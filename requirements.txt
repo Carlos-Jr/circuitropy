@@ -1,0 +1,3 @@
+# Runtime dependencies for full Circuitropy experience.
+# Core library works with Python stdlib only; DAG rendering needs matplotlib.
+matplotlib>=3.8
