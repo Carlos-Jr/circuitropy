@@ -101,6 +101,57 @@ def _node_map(tb: Circuitropy) -> dict[int, dict[str, object]]:
     return {node["id"]: node for node in tb.node}
 
 
+def _max_depth(tb: Circuitropy) -> int:
+    return max((node["level"] for node in tb.node), default=0)
+
+
+def _fanout_count(tb: Circuitropy) -> int:
+    return sum(len(node["fanout"]) for node in tb.node)
+
+
+def _assert_no_duplicate_wire_fanouts(tb: Circuitropy) -> None:
+    for node in tb.node:
+        wire_keys = [
+            (tuple(fanout["input"]), tuple(fanout["invert"]))
+            for fanout in node["fanout"]
+            if fanout["op"] == "-"
+        ]
+        assert len(wire_keys) == len(set(wire_keys))
+
+
+def _evaluate(tb: Circuitropy, pi_values: dict[int, int]) -> tuple[int, ...]:
+    values = {(pi_id, 0): value for pi_id, value in pi_values.items()}
+
+    for node in sorted(tb.node, key=lambda item: (item["level"], item["id"])):
+        fanin_values = [
+            values[(source_id, output_index)]
+            for source_id, output_index in node["fanin"]
+        ]
+        for output_index, fanout in enumerate(node["fanout"]):
+            terms = [
+                fanin_values[input_index] ^ invert
+                for input_index, invert in zip(fanout["input"], fanout["invert"])
+            ]
+            op = fanout["op"]
+            if op == "&":
+                value = int(all(terms))
+            elif op == "|":
+                value = int(any(terms))
+            elif op == "^":
+                value = 0
+                for term in terms:
+                    value ^= term
+            elif op == "M":
+                value = int(sum(terms) > len(terms) // 2)
+            elif op == "-":
+                value = terms[0]
+            else:
+                raise AssertionError(f"Unexpected op: {op}")
+            values[(node["id"], output_index)] = value
+
+    return tuple(values[(po_id, 0)] for po_id in tb.po)
+
+
 def test_apply_requires_loaded_circuit() -> None:
     tb = Circuitropy()
 
@@ -119,6 +170,10 @@ def test_apply_depth_and_energy_use_different_selection_policies(tmp_path: Path)
     assert METHOD_REGISTRY[DEPTH_ORIENTED]
     assert METHOD_REGISTRY[ENERGY_ORIENTED]
 
+    original_tb = _build_branching_tb()
+    original_depth = _max_depth(original_tb)
+    original_fanouts = _fanout_count(original_tb)
+
     depth_tb = _build_branching_tb()
     depth_tb.entropy = 123.0
     returned_tb = depth_tb.apply(DEPTH_ORIENTED)
@@ -131,14 +186,26 @@ def test_apply_depth_and_energy_use_different_selection_policies(tmp_path: Path)
     depth_nodes = _node_map(depth_tb)
     energy_nodes = _node_map(energy_tb)
 
+    assert _max_depth(depth_tb) == original_depth
+    assert _max_depth(energy_tb) > original_depth
+    assert _fanout_count(depth_tb) > original_fanouts
+    assert _fanout_count(energy_tb) > _fanout_count(depth_tb)
+    _assert_no_duplicate_wire_fanouts(depth_tb)
+    _assert_no_duplicate_wire_fanouts(energy_tb)
+    for pi0 in (0, 1):
+        for pi1 in (0, 1):
+            pi_values = {0: pi0, 1: pi1}
+            assert _evaluate(depth_tb, pi_values) == _evaluate(original_tb, pi_values)
+            assert _evaluate(energy_tb, pi_values) == _evaluate(original_tb, pi_values)
+
     assert any(ref[0] == 2 for ref in depth_nodes[4]["fanin"])
     assert not any(ref[0] == 2 for ref in energy_nodes[4]["fanin"])
     assert any(ref[0] == 3 for ref in energy_nodes[4]["fanin"])
 
-    assert any(ref[0] == 5 for ref in depth_nodes[9]["fanin"])
-    assert any(ref[0] == 6 for ref in energy_nodes[9]["fanin"])
+    assert any(ref == [2, 0] for ref in depth_nodes[9]["fanin"])
+    assert any(ref[0] == 4 for ref in energy_nodes[9]["fanin"])
 
-    assert depth_nodes[9]["level"] > 2
+    assert depth_nodes[9]["level"] == 2
     assert energy_nodes[9]["level"] > depth_nodes[9]["level"]
     assert depth_nodes[9]["suport"] == [0, 1]
     assert energy_nodes[9]["suport"] == [0, 1]
