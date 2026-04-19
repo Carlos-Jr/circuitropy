@@ -49,6 +49,22 @@ The images below are generated from `test_files/half_adder.v`.
 
 ![Energy-oriented half adder DAG](../assets/images/dag_multi_output_test.png)
 
+To generate this example, apply the energy-oriented optimization before
+rendering:
+
+```python
+from circuitropy import ENERGY_ORIENTED, Circuitropy
+
+tb = Circuitropy("test_files/half_adder.v").apply(ENERGY_ORIENTED)
+tb.visualize_dag(
+    output_path="dag_multi_output_test.png",
+    orientation="horizontal",
+)
+```
+
+The optimized half adder keeps the original logic outputs while adding WIRE
+outputs for serialized fanout. Dashed edges still mark inverted inputs.
+
 ## Visual conventions
 
 | Element | Convention |
@@ -92,3 +108,11 @@ M 3
 | `7` | brown |
 
 Higher indexes reuse the same palette cyclically.
+
+## Visualization dependencies
+
+Install the visualization dependencies if they are not already available:
+
+```bash
+python -m pip install matplotlib networkx
+```
