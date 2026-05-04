@@ -7,7 +7,7 @@ calculation time.
 ## Basic usage
 
 ```bash
-python run_tests.py test_files -o entropy_results.csv --chunks 2 --parallel_chunks 2
+python run_tests.py test_files -o entropy_results.csv --chunks 2 --parallel-chunks 2
 ```
 
 By default, the script runs:

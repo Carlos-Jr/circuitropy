@@ -31,7 +31,8 @@ def parse_args() -> argparse.Namespace:
         help="Numero total de chunks em que o circuito sera dividido (padrao: 2).",
     )
     parser.add_argument(
-        "--parallel_chunks",
+        "--parallel-chunks",
+        dest="parallel_chunks",
         type=int,
         default=2,
         help="Numero de chunks calculados simultaneamente (padrao: 2).",
@@ -53,12 +54,24 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--original-only",
+        "--no-transforms",
+        action="store_true",
+        help="Executa apenas o circuito original, sem aplicar EO nem DO.",
+    )
+    parser.add_argument(
         "--images-dir",
         default=None,
         help=(
             "Pasta opcional para salvar imagens PNG dos circuitos de cada "
-            "arquivo/metodo."
+            "arquivo/metodo. Se omitido, nenhuma imagem eh gerada."
         ),
+    )
+    parser.add_argument(
+        "--no-images",
+        "--csv-only",
+        action="store_true",
+        help="Gera apenas o CSV, sem imagens PNG.",
     )
     parser.add_argument(
         "--image-orientation",
@@ -66,7 +79,15 @@ def parse_args() -> argparse.Namespace:
         default="horizontal",
         help="Orientacao das imagens geradas com --images-dir (padrao: horizontal).",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.original_only and (args.energy_oriented or args.depth_oriented):
+        parser.error(
+            "--original-only/--no-transforms nao pode ser combinado com "
+            "--energy-oriented ou --depth-oriented."
+        )
+    if args.no_images and args.images_dir is not None:
+        parser.error("--no-images/--csv-only nao pode ser combinado com --images-dir.")
+    return args
 
 
 def find_verilog_files(root: Path) -> list[Path]:
@@ -87,6 +108,9 @@ def image_output_path(images_dir: Path, relative_path: Path, method: str) -> Pat
 
 def selected_methods(args: argparse.Namespace) -> list[tuple[str, str | None]]:
     methods: list[tuple[str, str | None]] = [("original", None)]
+    if args.original_only:
+        return methods
+
     run_all_transforms = not args.energy_oriented and not args.depth_oriented
 
     if args.energy_oriented or run_all_transforms:
@@ -116,7 +140,7 @@ def main() -> int:
         return 1
 
     if args.parallel_chunks <= 0:
-        print("--parallel_chunks deve ser um inteiro positivo.", file=sys.stderr)
+        print("--parallel-chunks deve ser um inteiro positivo.", file=sys.stderr)
         return 1
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,7 +168,7 @@ def main() -> int:
         print(f"input_dir={input_dir}")
         print(f"output={output_path}")
         print(f"chunks={args.chunks}")
-        print(f"parallel_chunks={args.parallel_chunks}")
+        print(f"parallel-chunks={args.parallel_chunks}")
         print(f"methods={','.join(label for label, _method in methods)}")
         if images_dir is not None:
             print(f"images_dir={images_dir}")
