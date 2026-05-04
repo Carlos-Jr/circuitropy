@@ -24,6 +24,32 @@ print(energy)
 print(tb.entropy)
 ```
 
+## Local gate energy
+
+`energy_in(gate_id, detailed=False)` returns the local entropic contribution of
+one gate:
+
+```text
+H(input_joint) - H(output_joint)
+```
+
+In this API, "energy" means this entropy difference in bits. It is computed from
+saved chunk partial files; it does not run a new simulation and does not create
+partials automatically.
+
+```python
+from circuitropy import Circuitropy
+
+tb = Circuitropy("test_files/half_adder.v")
+tb.update_entropy(chunks=8, save_entropy=True)
+
+gate_energy = tb.energy_in(42)
+details = tb.energy_in(42, detailed=True)
+```
+
+Call `update_entropy(chunks=N, save_entropy=True)` first. Without saved partials,
+`energy_in()` raises an error explaining the required call.
+
 ## Rust simulator dependency
 
 Before calling `update_entropy()`, build the simulator:
@@ -44,6 +70,8 @@ The method accepts these parameters:
 |---|---|
 | `chunks` | Total number of chunks the circuit is divided into. |
 | `parallel_chunks` | Number of chunks executed simultaneously. Defaults to `2`. |
+| `save_entropy` | Keep binary chunk partials so `energy_in(gate_id)` can query local entropy later. Defaults to `False`. |
+| `entropy_dir` | Optional directory where saved partials are written when `save_entropy=True`. |
 
 | Call | Mode |
 |---|---|
@@ -54,7 +82,8 @@ The method accepts these parameters:
 
 Chunks are dispatched in successive batches of `parallel_chunks` until all
 chunks have been processed. Chunk results are merged automatically. Temporary
-binary files are created and deleted in a system temp directory.
+binary files are created and deleted in a system temp directory unless
+`save_entropy=True`.
 
 To control chunking explicitly:
 

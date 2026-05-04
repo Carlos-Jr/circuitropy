@@ -1,23 +1,23 @@
 # Iron Circuit Sim
 
-Exact combinational circuit simulator in Rust. The program processes all nodes in the circuit, collects input and output state counts for each output (fanout) of every node, and computes the informational entropy per output and for the entire circuit.
+Exact combinational circuit simulator in Rust. The program processes all nodes in the circuit, collects joint input and joint output state counts for every node, and computes the informational entropy per node and for the entire circuit.
 
 ## What the program computes
 
-Each node can have multiple outputs (fanout). For each output with N inputs:
+Each node can have multiple outputs (fanout). For each node, the simulator stores:
 
-- Joint count of the N inputs: `n00...0`, `n00...1`, ..., `n11...1` (2^N counters)
-- `pop_y`: how many times `Y=1` occurred
+- `input_joint`: counts for every joint pattern of the node fanins
+- `output_joint`: counts for every joint pattern of the node fanout outputs
 
-The metric reported per output is:
+The metric reported per node is:
 
 ```text
 H(X) - H(Y)
 ```
 
-where `H(X)` is the Shannon entropy of the joint input distribution and `H(Y)` is the entropy of the output.
+where `H(X)` is the Shannon entropy of the joint input distribution and `H(Y)` is the entropy of the joint output distribution.
 
-The total circuit entropy is the sum over all outputs of all nodes.
+The total circuit entropy is the sum over all nodes.
 
 ## Input JSON format
 
@@ -173,60 +173,88 @@ Example:
 cargo run --release -- merge part_0.bin part_1.bin -o merged.txt
 ```
 
+### Local energy from saved partials
+
+```bash
+circuit_sim energy <gate_id> <p1.bin> [p2.bin ...] [--json]
+```
+
+Example:
+
+```bash
+cargo run --release -- energy 42 part_0.bin part_1.bin --json
+```
+
+The command reads the new binary partial format, merges only the requested gate
+counts, and returns `H(input_joint) - H(output_joint)` for that gate. It does
+not simulate the circuit.
+
 ## Generated outputs
 
 ### Text report
 
-The text output file contains one line per output of each node:
+The text output is compact JSON. Pattern labels are omitted to reduce file size;
+the array index is the pattern number. For example,
+`input_patterns_count=[2,3,2,1]` means pattern `0` occurred twice, pattern `1`
+occurred three times, pattern `2` occurred twice, and pattern `3` occurred once.
 
-```text
-# circuit_sim state counts | pis=3 outputs=4
-# gate out op k total joint_counts... y0 y1
-gate=4 out=0 op=M k=3 total=8 n000=1 n001=1 n010=1 n011=1 n100=1 n101=1 n110=1 n111=1 y0=4 y1=4
-gate=4 out=1 op=& k=3 total=8 n00=2 n01=2 n10=2 n11=2 y0=6 y1=2
-gate=4 out=2 op=- k=3 total=8 n0=4 n1=4 y0=4 y1=4
-gate=4 out=3 op=- k=3 total=8 n0=4 n1=4 y0=4 y1=4
+```json
+{
+  "format": "circuitropy-counts-v2",
+  "pis": 2,
+  "nodes": [
+    {
+      "gate": 4,
+      "n_inputs": 2,
+      "n_outputs": 1,
+      "total": 8,
+      "input_patterns_count": [2, 3, 2, 1],
+      "output_patterns_count": [5, 3]
+    }
+  ]
+}
 ```
-
-Where:
-
-- `gate`: node ID
-- `out`: output index within the node's `fanout`
-- `op`: output operator
-- `k`: local support size of the node
-- `total`: total number of evaluated vectors
-- `nXXX=V`: joint input pattern count (labels generated dynamically based on number of inputs)
-- `y0`, `y1`: counts of `Y=0` and `Y=1`
 
 ### Binary partial file
 
-Binary format (version 3, little-endian):
+Binary format version 5 replaces the older partial format. Older partials are
+not read by this version.
+
+Header, little-endian:
 
 ```text
-Header (38 bytes):
   magic[4]       = "CSIM"
-  version u8     = 3
-  flags   u8     = 1
+  version u8     = 5
+  flags   u8     = 0
   n_pis   u32
   start   u64
   count   u64
   circuit_hash u64
   n_records u32
-
-Record (variable size):
-  gate_id       u32
-  output_index  u32
-  op            u8
-  n_jc          u16    (number of joint counts: 2^n_inputs)
-  pop_y         u64
-  joint_counts  u64 x n_jc
 ```
+
+Each record:
+
+```text
+  codec              u8       0=raw compact payload, 1=LZ4 payload
+  gate_id            LEB128
+  n_inputs           LEB128
+  n_outputs          LEB128
+  raw_payload_len    LEB128
+  stored_payload_len LEB128
+  payload bytes
+```
+
+The raw payload stores `input_joint` followed by `output_joint`. Counts are
+LEB128 varints and histogram runs use tags for zero runs, repeated values, and
+literal runs. The writer compresses each compact record payload with LZ4 and
+stores the compressed form only when it is smaller than raw.
 
 The merge validates:
 
 - `circuit_hash`
 - `n_pis`
-- record count
+- record schema
 - overlap between `[start, start + count)` ranges
 
 ## How the program works
@@ -237,7 +265,7 @@ The circuit is loaded into:
 
 - `Circuit`: PIs, POs, gates, topological levels, and metadata
 - `Gate`: fanins, fanouts (each with op, input indices, and inversions), local support
-- `GateResult`: final counts per output of each node
+- `NodeResult`: final joint input/output counts for each node
 
 ### 2. `full` mode
 
@@ -265,7 +293,7 @@ The evaluation kernel (`eval_output_words`) is generalized for N inputs:
 - Applies per-input inversion as indicated in the `fanout`
 - Computes the operation (`AND`, `OR`, `XOR`, `Majority`, `Wire`)
 - Counts the 2^N joint input combinations via popcount
-- Computes `pop_y` (count of `Y=1`)
+- Counts the 2^M joint output combinations for multi-output nodes
 
 For `Majority` with arbitrary odd N inputs, it uses a word-level adder tree to efficiently compute the threshold.
 
@@ -286,8 +314,8 @@ The program uses reference counting to release intermediate signals as soon as t
 - `sim/shared.rs`: generalized bit-parallel kernel and shared utilities
 - `sim/full.rs`: full simulation
 - `sim/chunk.rs`: chunk simulation
-- `io/report.rs`: text output with dynamic labels
-- `io/partial_bin.rs`: binary partial read, write, and merge
+- `io/report.rs`: compact JSON text output
+- `io/partial_bin.rs`: compact binary partial read, write, merge, and local energy lookup
 
 ## Building
 
@@ -315,3 +343,4 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 - Use `--mode full` when you want to force full simulation by local support.
 - Use `--mode chunk --count ... --binary ...` for large circuits or distributed execution.
 - Use `merge` to combine partials from the entire circuit into a final report.
+- Use `energy <gate_id> ... --json` to query one gate from saved partials.

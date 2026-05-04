@@ -7,6 +7,7 @@ use std::env;
 pub enum Command {
     Sim(SimArgs),
     Merge(MergeArgs),
+    Energy(EnergyArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +29,12 @@ pub struct SimArgs {
 pub struct MergeArgs {
     pub partials: Vec<String>,
     pub output: String,
+}
+
+pub struct EnergyArgs {
+    pub gate_id: u32,
+    pub partials: Vec<String>,
+    pub json: bool,
 }
 
 impl SimulationMode {
@@ -54,7 +61,8 @@ pub fn parse_args() -> Command {
         eprintln!(
             "Usage:\n  circuit_sim <input.json> [-o out.txt] [--mode auto|full|chunk]\n             \
              [--start <u64>] [--count <u64>] [--binary <partial.bin>]\n  \
-             circuit_sim merge <p1.bin> [p2.bin …] [-o out.txt]"
+             circuit_sim merge <p1.bin> [p2.bin …] [-o out.txt]\n  \
+             circuit_sim energy <gate_id> <p1.bin> [p2.bin …] [--json]"
         );
         std::process::exit(1);
     }
@@ -78,6 +86,35 @@ pub fn parse_args() -> Command {
             std::process::exit(1);
         }
         return Command::Merge(MergeArgs { partials, output });
+    }
+
+    if args[1] == "energy" {
+        if args.len() < 4 {
+            eprintln!("energy: expected <gate_id> and at least one partial file");
+            std::process::exit(1);
+        }
+        let gate_id = args[2]
+            .parse::<u32>()
+            .expect("energy: <gate_id> must be u32");
+        let mut partials = Vec::new();
+        let mut json = false;
+        let mut i = 3usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--json" => json = true,
+                p => partials.push(p.to_string()),
+            }
+            i += 1;
+        }
+        if partials.is_empty() {
+            eprintln!("energy: no partial files specified");
+            std::process::exit(1);
+        }
+        return Command::Energy(EnergyArgs {
+            gate_id,
+            partials,
+            json,
+        });
     }
 
     let input = args[1].clone();

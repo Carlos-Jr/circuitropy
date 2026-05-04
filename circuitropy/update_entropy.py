@@ -1,10 +1,13 @@
 import json
+import hashlib
 import os
 import re
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
+from .entropy_state import clear_saved_entropy
 from .generate_overview import _state_overview
 
 _BINARY = Path(__file__).parent / "iron_circuit_sim" / "target" / "release" / "circuit_sim"
@@ -27,6 +30,16 @@ def _parse_entropy(stdout: str) -> float:
     if not match:
         raise RuntimeError(f"Unexpected output from circuit_sim:\n{stdout}")
     return float(match.group(1))
+
+
+def _circuit_identifier(circuit_json: dict[str, Any]) -> str:
+    payload = json.dumps(
+        circuit_json,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _run_full(json_path: str) -> float:
@@ -63,65 +76,95 @@ def _build_chunk_plan(n_pis: int, n_chunks: int) -> list[tuple[int, int, int]]:
     return plan
 
 
-def _run_chunks_parallel(json_path: str, n_pis: int, n_chunks: int, parallel_chunks: int) -> float:
+def _run_chunks_parallel(
+    json_path: str,
+    n_pis: int,
+    n_chunks: int,
+    parallel_chunks: int,
+    partials_dir: Path | None = None,
+) -> tuple[float, list[str]]:
     plan = _build_chunk_plan(n_pis, n_chunks)
 
-    with tempfile.TemporaryDirectory(prefix="circuit_sim_") as tmpdir:
-        bin_files: list[str] = [
-            str(Path(tmpdir) / f"chunk_{chunk_idx}.bin")
-            for chunk_idx, _, _ in plan
-        ]
-        failures: list[str] = []
+    if partials_dir is None:
+        with tempfile.TemporaryDirectory(prefix="circuit_sim_") as tmpdir:
+            entropy, _ = _run_chunks_in_dir(
+                json_path,
+                plan,
+                parallel_chunks,
+                Path(tmpdir),
+            )
+        return entropy, []
 
-        for batch_start in range(0, len(plan), parallel_chunks):
-            batch = plan[batch_start : batch_start + parallel_chunks]
-            processes: list[tuple[int, subprocess.Popen[str]]] = []
+    partials_dir.mkdir(parents=True, exist_ok=True)
+    return _run_chunks_in_dir(json_path, plan, parallel_chunks, partials_dir)
 
-            for chunk_idx, start, count in batch:
-                bin_path = bin_files[chunk_idx]
-                proc = subprocess.Popen(
-                    [
-                        str(_BINARY),
-                        json_path,
-                        "--mode",
-                        "chunk",
-                        "--start",
-                        str(start),
-                        "--count",
-                        str(count),
-                        "--binary",
-                        bin_path,
-                        "-o",
-                        os.devnull,
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
+
+def _run_chunks_in_dir(
+    json_path: str,
+    plan: list[tuple[int, int, int]],
+    parallel_chunks: int,
+    partials_dir: Path,
+) -> tuple[float, list[str]]:
+    bin_files: list[str] = [
+        str(partials_dir / f"chunk_{chunk_idx}.bin") for chunk_idx, _, _ in plan
+    ]
+    failures: list[str] = []
+
+    for batch_start in range(0, len(plan), parallel_chunks):
+        batch = plan[batch_start : batch_start + parallel_chunks]
+        processes: list[tuple[int, subprocess.Popen[str]]] = []
+
+        for chunk_idx, start, count in batch:
+            bin_path = bin_files[chunk_idx]
+            proc = subprocess.Popen(
+                [
+                    str(_BINARY),
+                    json_path,
+                    "--mode",
+                    "chunk",
+                    "--start",
+                    str(start),
+                    "--count",
+                    str(count),
+                    "--binary",
+                    bin_path,
+                    "-o",
+                    os.devnull,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            processes.append((chunk_idx, proc))
+
+        for chunk_idx, proc in processes:
+            stdout, _ = proc.communicate()
+            if proc.returncode != 0:
+                failures.append(
+                    f"chunk {chunk_idx} failed with exit code {proc.returncode}:\n{stdout}"
                 )
-                processes.append((chunk_idx, proc))
 
-            for chunk_idx, proc in processes:
-                stdout, _ = proc.communicate()
-                if proc.returncode != 0:
-                    failures.append(
-                        f"chunk {chunk_idx} failed with exit code {proc.returncode}:\n{stdout}"
-                    )
+    if failures:
+        raise RuntimeError("\n\n".join(failures))
 
-        if failures:
-            raise RuntimeError("\n\n".join(failures))
+    merge_txt = str(partials_dir / "merged.txt")
+    result = subprocess.run(
+        [str(_BINARY), "merge"] + bin_files + ["-o", merge_txt],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
 
-        merge_txt = str(Path(tmpdir) / "merged.txt")
-        result = subprocess.run(
-            [str(_BINARY), "merge"] + bin_files + ["-o", merge_txt],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-
-    return _parse_entropy(result.stdout)
+    return _parse_entropy(result.stdout), bin_files
 
 
-def update_entropy(self, chunks: int | None = 2, parallel_chunks: int = 2) -> float:
+def update_entropy(
+    self,
+    chunks: int | None = 2,
+    parallel_chunks: int = 2,
+    save_entropy: bool = False,
+    entropy_dir: str | os.PathLike[str] | None = None,
+) -> float:
     """Simulate the circuit and store the total Shannon entropy in self.entropy.
 
     Parameters
@@ -136,6 +179,14 @@ def update_entropy(self, chunks: int | None = 2, parallel_chunks: int = 2) -> fl
         Number of chunks that can be executed simultaneously (default: 2).
         Must be a positive integer. Chunks are dispatched in successive
         batches of this size until all ``chunks`` have been processed.
+    save_entropy : bool
+        When ``True``, keep the binary partial files generated by chunk mode so
+        ``energy_in(gate_id)`` can query local entropy later. This requires
+        chunk mode; ``energy_in`` never runs a new simulation automatically.
+    entropy_dir : str | os.PathLike | None
+        Optional directory for saved partial files. When omitted and
+        ``save_entropy=True``, a temporary directory is kept alive by this
+        object.
 
     Returns
     -------
@@ -144,6 +195,11 @@ def update_entropy(self, chunks: int | None = 2, parallel_chunks: int = 2) -> fl
     """
     if not isinstance(parallel_chunks, int) or parallel_chunks <= 0:
         raise ValueError("parallel_chunks must be a positive integer")
+    if save_entropy and chunks is None:
+        raise ValueError(
+            "save_entropy=True requires chunk mode. "
+            "Call update_entropy(chunks=N, save_entropy=True)."
+        )
     if not self.node:
         raise ValueError(
             "Circuit has no nodes. Run generate_overview() before update_entropy()."
@@ -152,6 +208,7 @@ def update_entropy(self, chunks: int | None = 2, parallel_chunks: int = 2) -> fl
     _check_binary()
 
     circuit_json = _state_overview(self)
+    circuit_id = _circuit_identifier(circuit_json)
     n_pis = len(self.pi)
     max_support = max((len(n["suport"]) for n in self.node), default=0)
 
@@ -168,14 +225,105 @@ def update_entropy(self, chunks: int | None = 2, parallel_chunks: int = 2) -> fl
         json.dump(circuit_json, tmp, ensure_ascii=False)
         json_path = tmp.name
 
+    clear_saved_entropy(self)
+    tempdir_holder = None
+    partials_dir: Path | None = None
+    if save_entropy:
+        if entropy_dir is None:
+            tempdir_holder = tempfile.TemporaryDirectory(prefix="circuitropy_entropy_")
+            partials_dir = Path(tempdir_holder.name)
+        else:
+            partials_dir = Path(entropy_dir)
+
     try:
         if use_chunk:
             assert chunks is not None
-            entropy = _run_chunks_parallel(json_path, n_pis, chunks, parallel_chunks)
+            entropy, partials = _run_chunks_parallel(
+                json_path,
+                n_pis,
+                chunks,
+                parallel_chunks,
+                partials_dir=partials_dir,
+            )
         else:
             entropy = _run_full(json_path)
+            partials = []
     finally:
         Path(json_path).unlink(missing_ok=True)
 
     self.entropy = entropy
+    if save_entropy:
+        self._entropy_tempdir = tempdir_holder
+        self._entropy_partials = {
+            "paths": partials,
+            "chunks": chunks,
+            "parallel_chunks": parallel_chunks,
+            "circuit_id": circuit_id,
+            "n_pis": n_pis,
+            "directory": str(partials_dir) if partials_dir is not None else None,
+        }
     return entropy
+
+
+def energy_in(self, gate_id: int, detailed: bool = False):
+    """Return local entropic energy H(input_joint) - H(output_joint) for a gate.
+
+    This query depends on binary partial files saved by a previous
+    ``update_entropy(chunks=N, save_entropy=True)`` call on the same object. It
+    does not run simulation and does not generate partials automatically.
+    """
+    metadata = getattr(self, "_entropy_partials", None)
+    if not metadata or not metadata.get("paths"):
+        raise RuntimeError(
+            "energy_in() requires saved partial files. First run "
+            "circuit.update_entropy(chunks=N, save_entropy=True). "
+            "energy_in() does not run a new simulation or generate partials automatically."
+        )
+
+    try:
+        gate_id_int = int(gate_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("gate_id must be an integer") from exc
+    if gate_id_int < 0:
+        raise ValueError("gate_id must be a non-negative integer")
+
+    _check_binary()
+
+    partials = [str(path) for path in metadata["paths"]]
+    missing = [path for path in partials if not Path(path).exists()]
+    if missing:
+        raise RuntimeError(
+            "Saved entropy partial files are missing. Re-run "
+            "circuit.update_entropy(chunks=N, save_entropy=True). "
+            f"Missing: {missing[:3]}"
+        )
+
+    try:
+        result = subprocess.run(
+            [str(_BINARY), "energy", str(gate_id_int)] + partials + ["--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        output = "\n".join(part for part in (exc.stdout, exc.stderr) if part)
+        if exc.returncode == 2:
+            raise ValueError(
+                f"gate_id {gate_id_int} was not found in the saved partial files"
+            ) from exc
+        raise RuntimeError(f"circuit_sim energy failed:\n{output}") from exc
+
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Unexpected output from circuit_sim energy:\n{result.stdout}") from exc
+
+    if not detailed:
+        return float(payload["energy"])
+
+    payload["partials"] = partials
+    payload["chunks"] = metadata["chunks"]
+    payload["parallel_chunks"] = metadata["parallel_chunks"]
+    payload["circuit_id"] = metadata["circuit_id"]
+    payload["directory"] = metadata["directory"]
+    return payload

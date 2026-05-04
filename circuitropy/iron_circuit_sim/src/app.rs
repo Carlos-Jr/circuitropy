@@ -5,8 +5,8 @@
 use std::time::Instant;
 
 use crate::circuit::{load_circuit, Circuit};
-use crate::cli::{Command, MergeArgs, SimArgs, SimulationMode};
-use crate::io::partial_bin::{merge_partials, write_partial_bin};
+use crate::cli::{Command, EnergyArgs, MergeArgs, SimArgs, SimulationMode};
+use crate::io::partial_bin::{local_energy_from_partials, merge_partials, write_partial_bin};
 use crate::io::report::write_counts_file;
 use crate::sim::chunk::simulate_chunk;
 use crate::sim::full::process_circuit;
@@ -23,6 +23,7 @@ pub fn run(command: Command) {
     match command {
         Command::Sim(args) => run_sim(args),
         Command::Merge(args) => run_merge(args),
+        Command::Energy(args) => run_energy(args),
     }
 }
 
@@ -118,6 +119,37 @@ fn run_merge(args: MergeArgs) {
     );
 
     eprintln!("Merge done in {:.3}ms", t0.elapsed().as_secs_f64() * 1000.0);
+}
+
+fn run_energy(args: EnergyArgs) {
+    let Some(local) = local_energy_from_partials(&args.partials, args.gate_id) else {
+        eprintln!("energy: gate_id {} not found in partial files", args.gate_id);
+        std::process::exit(2);
+    };
+
+    if args.json {
+        let payload = serde_json::json!({
+            "gate_id": local.gate_id,
+            "n_inputs": local.n_inputs,
+            "n_outputs": local.n_outputs,
+            "total": local.total,
+            "input_entropy": local.input_entropy,
+            "output_entropy": local.output_entropy,
+            "energy": local.energy,
+            "circuit_hash": format!("{:#018x}", local.circuit_hash),
+            "n_pis": local.n_pis,
+        });
+        println!("{}", payload);
+    } else {
+        println!("gate_id = {}", local.gate_id);
+        println!("n_inputs = {}", local.n_inputs);
+        println!("n_outputs = {}", local.n_outputs);
+        println!("total = {}", local.total);
+        println!("input_entropy = {:.12} bits", local.input_entropy);
+        println!("output_entropy = {:.12} bits", local.output_entropy);
+        println!("energy = {:.12} bits", local.energy);
+        println!("circuit_hash = {:#018x}", local.circuit_hash);
+    }
 }
 
 fn resolve_execution_plan(args: &SimArgs, circuit: &Circuit, max_support: usize) -> ExecutionPlan {

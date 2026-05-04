@@ -7,6 +7,7 @@ import warnings
 from copy import deepcopy
 from typing import Callable
 
+from .entropy_state import clear_saved_entropy
 from .generate_overview import _state_overview
 from .optimization_methods import (
     DEPTH_ORIENTED,
@@ -107,6 +108,7 @@ def apply(self, method: object):
     self.po = list(transformed["pos"])
     self.node = list(transformed["nodes"])
     self.entropy = None
+    clear_saved_entropy(self)
     return self
 
 

@@ -59,6 +59,18 @@ cd circuitropy/iron_circuit_sim
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
+To inspect the local entropic contribution of a gate, keep chunk partials during
+the entropy run and query them afterward:
+
+```python
+tb.update_entropy(chunks=8, save_entropy=True)
+gate_energy = tb.energy_in(42)
+```
+
+Here "energy" means the local entropy difference
+`H(input_joint) - H(output_joint)` in bits. `energy_in()` requires saved partials
+from `update_entropy(..., save_entropy=True)` and does not run a new simulation.
+
 The EO/DO optimizations used by `apply()` are implemented in a second Rust binary bundled under `circuitropy/eo_do_rs/` and parallelized with [`rayon`](https://crates.io/crates/rayon). Build it once before calling `apply(ENERGY_ORIENTED)` or `apply(DEPTH_ORIENTED)`:
 
 ```bash

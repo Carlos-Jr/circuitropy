@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+from .entropy_state import clear_saved_entropy
 from .verilog_utils import (
     build_drivers,
     build_gates,
@@ -119,6 +120,8 @@ def generate_overview(self):
     self.pi = overview["pis"]
     self.po = overview["pos"]
     self.node = overview["nodes"]
+    self.entropy = None
+    clear_saved_entropy(self)
     return overview
 
 

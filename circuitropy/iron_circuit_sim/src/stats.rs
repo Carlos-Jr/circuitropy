@@ -25,10 +25,10 @@ pub fn entropy(counts: &[u64]) -> f64 {
 pub fn total_entropy(results: &[NodeResult]) -> f64 {
     results
         .par_iter()
-        .map(|r| {
-            let h_in = entropy(&r.input_joint);
-            let h_out = entropy(&r.output_joint);
-            h_in - h_out
-        })
+        .map(local_entropy)
         .sum()
+}
+
+pub fn local_entropy(result: &NodeResult) -> f64 {
+    entropy(&result.input_joint) - entropy(&result.output_joint)
 }

@@ -80,6 +80,34 @@ energy = tb.update_entropy(chunks=2, parallel_chunks=2)
 ```
 
 Use `chunks=None` to force full mode when the circuit is small enough.
+Pass `save_entropy=True` in chunk mode to keep binary partials for later local
+gate queries:
+
+```python
+tb.update_entropy(chunks=8, save_entropy=True)
+```
+
+## `energy_in(gate_id, detailed=False)`
+
+Returns the local entropic energy of a gate in bits:
+
+```text
+H(input_joint) - H(output_joint)
+```
+
+This method requires saved partials from a previous
+`update_entropy(chunks=N, save_entropy=True)` call on the same object. It does
+not run a new simulation or generate partials automatically.
+
+```python
+tb.update_entropy(chunks=8, save_entropy=True)
+gate_energy = tb.energy_in(42)
+details = tb.energy_in(42, detailed=True)
+```
+
+With `detailed=False`, the return value is a `float`. With `detailed=True`, the
+return value includes `input_entropy`, `output_entropy`, `energy`, gate metadata,
+chunk metadata, and the saved partial paths.
 
 ## `visualize_dag(output_path, orientation="horizontal", level_window=None)`
 
