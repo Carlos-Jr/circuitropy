@@ -24,6 +24,7 @@ pub struct SimArgs {
     pub mode: SimulationMode,
     pub start: Option<u64>,
     pub count: Option<u64>,
+    pub block_size: Option<u64>,
 }
 
 pub struct MergeArgs {
@@ -60,7 +61,7 @@ pub fn parse_args() -> Command {
     if args.len() < 2 {
         eprintln!(
             "Usage:\n  circuit_sim <input.json> [-o out.txt] [--mode auto|full|chunk]\n             \
-             [--start <u64>] [--count <u64>] [--binary <partial.bin>]\n  \
+             [--start <u64>] [--count <u64>] [--block-size <u64>] [--binary <partial.bin>]\n  \
              circuit_sim merge <p1.bin> [p2.bin …] [-o out.txt]\n  \
              circuit_sim energy <gate_id> <p1.bin> [p2.bin …] [--json]"
         );
@@ -123,6 +124,7 @@ pub fn parse_args() -> Command {
     let mut mode = SimulationMode::Auto;
     let mut start: Option<u64> = None;
     let mut count: Option<u64> = None;
+    let mut block_size: Option<u64> = None;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -147,6 +149,14 @@ pub fn parse_args() -> Command {
                 i += 1;
                 count = Some(args[i].parse::<u64>().expect("--count must be u64"));
             }
+            "--block-size" => {
+                i += 1;
+                block_size = Some(
+                    args[i]
+                        .parse::<u64>()
+                        .expect("--block-size must be u64"),
+                );
+            }
             other => {
                 eprintln!("Unknown argument: {}", other);
                 std::process::exit(1);
@@ -162,5 +172,6 @@ pub fn parse_args() -> Command {
         mode,
         start,
         count,
+        block_size,
     })
 }

@@ -129,11 +129,27 @@ Simulates a slice of the global truth table, represented by the range:
 
 This mode exists for large circuits and for distributed execution across multiple independent jobs. Each job can generate a binary partial file, later combined with `merge`.
 
+The range is processed as parallel vertical blocks: the range is split into
+blocks of `--block-size` vectors (default `2^20`, auto-shrunk for small runs
+so every core gets work) and each rayon thread simulates the whole circuit
+over one block at a time, accumulating per-gate histograms. Peak memory is
+`threads × live signals × block size / 8` bytes — independent of the total
+`count` — so a single process can sweep very large ranges (e.g. 45 PIs).
+
 Rules:
 
 - `--start` is optional, defaults to `0`
 - `--count` is optional only when the number of PIs is `<= 63`
+- `--block-size` is optional; it only affects speed/memory, never the results
 - `--binary` writes the partial result in binary format
+- `[start, start + count)` must lie inside the truth table: `start + count <= 2^n_pis`.
+  Out-of-range vectors would wrap around and silently count patterns more than
+  once, so the program rejects them
+- before simulating, the program estimates the peak memory
+  (threads × (live signal vectors × words per block + histogram accumulators))
+  and refuses to run when the estimate exceeds the available memory reported
+  by the OS, suggesting the largest power-of-two `--block-size` that fits.
+  Set `CIRCUIT_SIM_FORCE_MEM=1` to bypass the check
 
 ## Command-line interface
 
@@ -141,7 +157,7 @@ Rules:
 
 ```bash
 circuit_sim <input.json> [-o states.txt] [--mode auto|full|chunk] \
-  [--start <u64>] [--count <u64>] [--binary <partial.bin>]
+  [--start <u64>] [--count <u64>] [--block-size <u64>] [--binary <partial.bin>]
 ```
 
 Examples:
@@ -279,11 +295,16 @@ This mode works well when the circuit's largest support is moderate.
 
 ### 3. `chunk` mode
 
-Instead of materializing local tables per node, `chunk` mode simulates a range of the global truth table:
+Instead of materializing local tables per node, `chunk` mode simulates a range of the global truth table, split into vertical blocks processed in parallel:
 
-- Each signal occupies `ceil(count / 64)` 64-bit words
-- PIs are generated analytically, without disk-stored tables
-- Nodes are evaluated level by level, with each output producing its signal vector
+- The range `[start, start + count)` is divided into blocks of `--block-size` vectors
+- Each rayon thread simulates the entire circuit over one block at a time:
+  signals occupy `ceil(block / 64)` 64-bit words and stay hot in cache across levels
+- PIs are generated analytically per block, without materializing global vectors
+- Per-gate histograms are accumulated per thread and reduced at the end;
+  sums are exact integer additions, so results are deterministic and identical
+  for any block size
+- Peak memory does not depend on the total `count`
 - Results can be saved as partials for later merging
 
 ### 4. Bit-parallel kernel
@@ -333,6 +354,11 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 - `chunk` supports up to `64` PIs
 - `chunk` without `--count` only works when `n_pis <= 63`
+- `chunk` validates `start + count <= 2^n_pis` and estimates peak memory
+  before allocating (see the chunk mode rules above)
+- `chunk` memory is bounded by the block size, not by `count`; a single
+  process can sweep a 45-PI table, and `scripts/run_parallel_chunks.py` is
+  only needed to distribute work across multiple machines
 - `full` depends on the size of the largest local support, not just the total number of PIs
 - Forced `full` may be correct but still infeasible in memory/time for some circuits
 - Automatic mode is conservative by design
