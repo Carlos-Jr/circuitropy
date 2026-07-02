@@ -8,6 +8,7 @@ use std::io::{self, BufWriter, Error, ErrorKind, Read, Write};
 
 use lz4_flex::block::{compress_prepend_size, decompress_size_prepended};
 
+use crate::circuit::MAX_GATE_ARITY;
 use crate::sim::shared::NodeResult;
 use crate::stats::{entropy, local_entropy};
 
@@ -21,14 +22,6 @@ const CODEC_LZ4: u8 = 1;
 const HIST_ZERO_RUN: u8 = 0;
 const HIST_REPEAT_RUN: u8 = 1;
 const HIST_LITERAL_RUN: u8 = 2;
-
-struct PartialData {
-    circuit_hash: u64,
-    n_pis: u32,
-    start: u64,
-    count: u64,
-    records: Vec<NodeResult>,
-}
 
 pub struct LocalEnergy {
     pub gate_id: u32,
@@ -163,10 +156,10 @@ fn decode_record_payload(
 }
 
 fn checked_histogram_len(bits: usize, field: &str) -> io::Result<usize> {
-    if bits >= usize::BITS as usize {
+    if bits > MAX_GATE_ARITY {
         return Err(invalid_data(format!(
-            "{}={} is too large for this platform",
-            field, bits
+            "{}={} exceeds the maximum gate arity {}; histogram would need 2^{} entries",
+            field, bits, MAX_GATE_ARITY, bits
         )));
     }
     Ok(1usize << bits)
@@ -205,7 +198,10 @@ fn decode_histogram(r: &mut ByteReader<'_>, expected_len: usize) -> io::Result<V
     Ok(out)
 }
 
-fn read_partial_bin(path: &str) -> std::io::Result<PartialData> {
+/// Fully decode a partial file into its records. Header compatibility/overlap
+/// is validated separately by `validate_partial_headers`; this only re-reads the
+/// header fields it needs to set each record's `total`.
+fn read_partial_bin(path: &str) -> std::io::Result<Vec<NodeResult>> {
     let mut data = Vec::new();
     File::open(path)?.read_to_end(&mut data)?;
     let mut r = ByteReader::new(&data);
@@ -224,10 +220,10 @@ fn read_partial_bin(path: &str) -> std::io::Result<PartialData> {
     }
     let _flags = r.u8()?;
 
-    let n_pis = r.u32le()?;
-    let start = r.u64le()?;
+    let _n_pis = r.u32le()?;
+    let _start = r.u64le()?;
     let count = r.u64le()?;
-    let circuit_hash = r.u64le()?;
+    let _circuit_hash = r.u64le()?;
     let n_records = r.u32le()? as usize;
 
     let mut records = Vec::with_capacity(n_records);
@@ -271,27 +267,32 @@ fn read_partial_bin(path: &str) -> std::io::Result<PartialData> {
         return Err(invalid_data("partial file has trailing bytes"));
     }
 
-    Ok(PartialData {
-        circuit_hash,
-        n_pis,
-        start,
-        count,
-        records,
-    })
+    Ok(records)
 }
 
+/// Accumulate partials one file at a time so the merge never holds more than a
+/// single decoded `PartialData` in memory (besides the running accumulator),
+/// which matters for the 45-bit flow with thousands of partials.
 pub fn merge_partials(paths: &[String]) -> Vec<NodeResult> {
-    let (all_data, _circuit_hash, _n_pis, expected_schema) = read_validated_partials(paths);
+    let validation = validate_partial_headers(paths);
     let mut acc: HashMap<u32, NodeResult> = HashMap::new();
-    let mut total_count: u64 = 0;
+    let mut expected_schema: Option<Vec<RecordSchema>> = None;
 
-    for pd in all_data {
-        total_count = total_count
-            .checked_add(pd.count)
-            .expect("total vector count overflows u64");
+    for &i in &validation.order {
+        let records = read_partial_bin(&paths[i]).expect("Cannot read partial file");
 
-        for r in pd.records {
-            let e = acc.entry(r.gate_id).or_insert(NodeResult {
+        // Validate this file's schema against the first one while accumulating.
+        let schema = record_schema(&records);
+        match &expected_schema {
+            None => expected_schema = Some(schema),
+            Some(first) => assert_eq!(
+                &schema, first,
+                "record schema mismatch in partial files"
+            ),
+        }
+
+        for r in records {
+            let e = acc.entry(r.gate_id).or_insert_with(|| NodeResult {
                 gate_id: r.gate_id,
                 n_inputs: r.n_inputs,
                 n_outputs: r.n_outputs,
@@ -306,40 +307,42 @@ pub fn merge_partials(paths: &[String]) -> Vec<NodeResult> {
                 *dst += src;
             }
         }
+        // `pd` is dropped here, releasing its memory before the next file.
     }
 
     let mut results: Vec<NodeResult> = acc.into_values().collect();
     for r in &mut results {
-        r.total = total_count;
+        r.total = validation.total_count;
     }
     results.sort_by_key(|r| r.gate_id);
 
-    assert_eq!(
-        record_schema(&results),
-        expected_schema,
-        "merged record schema mismatch"
-    );
+    if let Some(expected) = expected_schema {
+        assert_eq!(
+            record_schema(&results),
+            expected,
+            "merged record schema mismatch"
+        );
+    }
 
     eprintln!(
         "Merged {} partial files — {} nodes, total vectors: {}",
         paths.len(),
         results.len(),
-        total_count
+        validation.total_count
     );
 
     results
 }
 
 pub fn local_energy_from_partials(paths: &[String], gate_id: u32) -> Option<LocalEnergy> {
-    let (all_data, circuit_hash, n_pis, _expected_schema) = read_validated_partials(paths);
+    let validation = validate_partial_headers(paths);
     let mut acc: Option<NodeResult> = None;
-    let mut total_count: u64 = 0;
 
-    for pd in all_data {
-        total_count = total_count
-            .checked_add(pd.count)
-            .expect("total vector count overflows u64");
-        let Some(result) = pd.records.into_iter().find(|r| r.gate_id == gate_id) else {
+    for &i in &validation.order {
+        // Skip every non-target record without decompressing or decoding it.
+        let Some(result) =
+            read_partial_record(&paths[i], gate_id).expect("Cannot read partial file")
+        else {
             continue;
         };
 
@@ -360,7 +363,7 @@ pub fn local_energy_from_partials(paths: &[String], gate_id: u32) -> Option<Loca
     }
 
     let mut result = acc?;
-    result.total = total_count;
+    result.total = validation.total_count;
     let input_entropy = entropy(&result.input_joint);
     let output_entropy = entropy(&result.output_joint);
     let energy = local_entropy(&result);
@@ -373,55 +376,178 @@ pub fn local_energy_from_partials(paths: &[String], gate_id: u32) -> Option<Loca
         input_entropy,
         output_entropy,
         energy,
-        circuit_hash,
-        n_pis,
+        circuit_hash: validation.circuit_hash,
+        n_pis: validation.n_pis,
     })
 }
 
-fn read_validated_partials(paths: &[String]) -> (Vec<PartialData>, u64, u32, Vec<RecordSchema>) {
+struct PartialHeader {
+    circuit_hash: u64,
+    n_pis: u32,
+    start: u64,
+    count: u64,
+}
+
+struct HeaderValidation {
+    /// Indices into `paths`, sorted by `start`.
+    order: Vec<usize>,
+    circuit_hash: u64,
+    n_pis: u32,
+    total_count: u64,
+}
+
+/// Read only the fixed header of a partial file (the first 34 bytes, up to and
+/// including `circuit_hash`), without touching any record payload.
+fn read_partial_header(path: &str) -> io::Result<PartialHeader> {
+    let mut buf = [0u8; 34];
+    File::open(path)?.read_exact(&mut buf)?;
+    let mut r = ByteReader::new(&buf);
+
+    let magic = r.take(4)?;
+    if magic != MAGIC.as_slice() {
+        return Err(invalid_data("invalid magic; not a CSIM partial file"));
+    }
+    let version = r.u8()?;
+    if version != VERSION {
+        return Err(invalid_data(format!(
+            "unsupported CSIM version {} (expected {})",
+            version, VERSION
+        )));
+    }
+    let _flags = r.u8()?;
+    let n_pis = r.u32le()?;
+    let start = r.u64le()?;
+    let count = r.u64le()?;
+    let circuit_hash = r.u64le()?;
+
+    Ok(PartialHeader {
+        circuit_hash,
+        n_pis,
+        start,
+        count,
+    })
+}
+
+/// First pass: read just the headers, confirm the partials are compatible and
+/// their ranges do not overlap, and report the order (by `start`) plus totals.
+fn validate_partial_headers(paths: &[String]) -> HeaderValidation {
     assert!(!paths.is_empty(), "No partial files to merge");
 
-    let first = read_partial_bin(&paths[0]).expect("Cannot read partial file");
-    let circuit_hash = first.circuit_hash;
-    let n_pis = first.n_pis;
-    let expected_schema = record_schema(&first.records);
-
-    let mut all_data: Vec<PartialData> = std::iter::once(Ok(first))
-        .chain(paths[1..].iter().map(|p| read_partial_bin(p)))
-        .map(|r| r.expect("Cannot read partial file"))
+    let headers: Vec<PartialHeader> = paths
+        .iter()
+        .map(|p| read_partial_header(p).expect("Cannot read partial header"))
         .collect();
-    all_data.sort_by_key(|pd| pd.start);
 
+    let circuit_hash = headers[0].circuit_hash;
+    let n_pis = headers[0].n_pis;
+
+    let mut order: Vec<usize> = (0..paths.len()).collect();
+    order.sort_by_key(|&i| headers[i].start);
+
+    let mut total_count: u64 = 0;
     let mut next_free_start: Option<u64> = None;
-    for pd in &all_data {
+    for &i in &order {
+        let h = &headers[i];
         assert_eq!(
-            pd.circuit_hash, circuit_hash,
+            h.circuit_hash, circuit_hash,
             "circuit_hash mismatch; partial files are from different circuits"
         );
-        assert_eq!(pd.n_pis, n_pis, "n_pis mismatch in partial files");
-        assert_eq!(
-            record_schema(&pd.records),
-            expected_schema,
-            "record schema mismatch in partial files"
-        );
-        assert!(pd.count > 0, "partial file with count=0 is invalid");
+        assert_eq!(h.n_pis, n_pis, "n_pis mismatch in partial files");
+        assert!(h.count > 0, "partial file with count=0 is invalid");
 
         if let Some(prev_end) = next_free_start {
             assert!(
-                pd.start >= prev_end,
+                h.start >= prev_end,
                 "partial files overlap; previous end: {}, next start: {}",
                 prev_end,
-                pd.start
+                h.start
             );
         }
         next_free_start = Some(
-            pd.start
-                .checked_add(pd.count)
+            h.start
+                .checked_add(h.count)
                 .expect("partial range overflows u64"),
         );
+        total_count = total_count
+            .checked_add(h.count)
+            .expect("total vector count overflows u64");
     }
 
-    (all_data, circuit_hash, n_pis, expected_schema)
+    HeaderValidation {
+        order,
+        circuit_hash,
+        n_pis,
+        total_count,
+    }
+}
+
+/// Read a single record for `gate_id`, advancing past every other record's
+/// payload without decompressing or decoding it. Only the header and per-record
+/// metadata are validated on this path (full schema validation is relaxed since
+/// non-target records are never decoded).
+fn read_partial_record(path: &str, gate_id: u32) -> io::Result<Option<NodeResult>> {
+    let mut data = Vec::new();
+    File::open(path)?.read_to_end(&mut data)?;
+    let mut r = ByteReader::new(&data);
+
+    let magic = r.take(4)?;
+    if magic != MAGIC.as_slice() {
+        return Err(invalid_data("invalid magic; not a CSIM partial file"));
+    }
+    let version = r.u8()?;
+    if version != VERSION {
+        return Err(invalid_data(format!(
+            "unsupported CSIM version {} (expected {})",
+            version, VERSION
+        )));
+    }
+    let _flags = r.u8()?;
+    let _n_pis = r.u32le()?;
+    let _start = r.u64le()?;
+    let count = r.u64le()?;
+    let _circuit_hash = r.u64le()?;
+    let n_records = r.u32le()? as usize;
+
+    for _ in 0..n_records {
+        let codec = r.u8()?;
+        let rec_gate = r.varint_u32("gate_id")?;
+        let n_inputs = r.varint_usize("n_inputs")?;
+        let n_outputs = r.varint_usize("n_outputs")?;
+        let raw_len = r.varint_usize("raw payload length")?;
+        let stored_len = r.varint_usize("stored payload length")?;
+
+        if rec_gate != gate_id {
+            r.take(stored_len)?; // skip payload, no decompress/decode
+            continue;
+        }
+
+        let stored_payload = r.take(stored_len)?;
+        let payload = match codec {
+            CODEC_RAW => stored_payload.to_vec(),
+            CODEC_LZ4 => decompress_size_prepended(stored_payload)
+                .map_err(|e| invalid_data(format!("invalid LZ4 payload: {}", e)))?,
+            other => return Err(invalid_data(format!("unknown record codec {}", other))),
+        };
+        if payload.len() != raw_len {
+            return Err(invalid_data(format!(
+                "payload length mismatch: decoded {}, expected {}",
+                payload.len(),
+                raw_len
+            )));
+        }
+
+        let (input_joint, output_joint) = decode_record_payload(&payload, n_inputs, n_outputs)?;
+        return Ok(Some(NodeResult {
+            gate_id: rec_gate,
+            n_inputs,
+            n_outputs,
+            total: count,
+            input_joint,
+            output_joint,
+        }));
+    }
+
+    Ok(None)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -599,17 +725,22 @@ mod tests {
         let results = vec![and_gate_result(2, 4, vec![1, 1, 1, 1], vec![3, 1])];
 
         write_partial_bin(&path, 0xabc, 2, 0, 4, &results).unwrap();
-        let partial = read_partial_bin(&path).unwrap();
+        let header = read_partial_header(&path).unwrap();
+        let records = read_partial_bin(&path).unwrap();
+        // The record-skipping reader returns the same record for the target gate.
+        let one = read_partial_record(&path, 2).unwrap().unwrap();
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(partial.circuit_hash, 0xabc);
-        assert_eq!(partial.n_pis, 2);
-        assert_eq!(partial.start, 0);
-        assert_eq!(partial.count, 4);
-        assert_eq!(partial.records.len(), 1);
-        assert_eq!(partial.records[0].gate_id, 2);
-        assert_eq!(partial.records[0].input_joint, vec![1, 1, 1, 1]);
-        assert_eq!(partial.records[0].output_joint, vec![3, 1]);
+        assert_eq!(header.circuit_hash, 0xabc);
+        assert_eq!(header.n_pis, 2);
+        assert_eq!(header.start, 0);
+        assert_eq!(header.count, 4);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].gate_id, 2);
+        assert_eq!(records[0].input_joint, vec![1, 1, 1, 1]);
+        assert_eq!(records[0].output_joint, vec![3, 1]);
+        assert_eq!(one.input_joint, vec![1, 1, 1, 1]);
+        assert_eq!(one.output_joint, vec![3, 1]);
     }
 
     #[test]
@@ -634,6 +765,61 @@ mod tests {
         assert_eq!(merged[0].total, 4);
         assert!((local.energy - local_entropy(&merged[0])).abs() < 1e-12);
         assert!((local.energy - (2.0 - entropy(&[3, 1]))).abs() < 1e-12);
+    }
+
+    #[test]
+    fn streaming_merge_sums_three_partials_in_range_order() {
+        // Three multi-gate partials covering [0,2)+[2,2)+[4,2), written out of
+        // start order to exercise the header sort.
+        let paths: Vec<String> = ["s_c", "s_a", "s_b"]
+            .iter()
+            .map(|l| partial_path(l))
+            .collect();
+        let mk = |a: u64, b: u64, c: u64, d: u64| {
+            vec![
+                and_gate_result(2, 2, vec![a, b, 0, 0], vec![a + b, 0]),
+                and_gate_result(7, 2, vec![0, 0, c, d], vec![0, c + d]),
+            ]
+        };
+        write_partial_bin(&paths[0], 0x55, 3, 4, 2, &mk(1, 1, 1, 1)).unwrap();
+        write_partial_bin(&paths[1], 0x55, 3, 0, 2, &mk(2, 0, 0, 2)).unwrap();
+        write_partial_bin(&paths[2], 0x55, 3, 2, 2, &mk(0, 2, 2, 0)).unwrap();
+
+        let merged = merge_partials(&paths);
+        // Energy via the record-skipping path must agree with the merged record.
+        let e2 = local_energy_from_partials(&paths, 2).unwrap();
+        let e7 = local_energy_from_partials(&paths, 7).unwrap();
+        for p in &paths {
+            let _ = std::fs::remove_file(p);
+        }
+
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].gate_id, 2);
+        assert_eq!(merged[0].input_joint, vec![3, 3, 0, 0]);
+        assert_eq!(merged[0].total, 6);
+        assert_eq!(merged[1].gate_id, 7);
+        assert_eq!(merged[1].input_joint, vec![0, 0, 3, 3]);
+        assert!((e2.energy - local_entropy(&merged[0])).abs() < 1e-12);
+        assert!((e7.energy - local_entropy(&merged[1])).abs() < 1e-12);
+        assert_eq!(e2.total, 6);
+    }
+
+    #[test]
+    fn record_skip_returns_none_for_absent_gate() {
+        let path = partial_path("skip");
+        let results = vec![
+            and_gate_result(2, 4, vec![1, 1, 1, 1], vec![3, 1]),
+            and_gate_result(9, 4, vec![2, 0, 2, 0], vec![2, 2]),
+        ];
+        write_partial_bin(&path, 0xabc, 2, 0, 4, &results).unwrap();
+        let hit = read_partial_record(&path, 9).unwrap();
+        let miss = read_partial_record(&path, 123).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(miss.is_none());
+        let hit = hit.unwrap();
+        assert_eq!(hit.gate_id, 9);
+        assert_eq!(hit.output_joint, vec![2, 2]);
     }
 
     #[test]

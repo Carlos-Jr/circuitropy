@@ -58,11 +58,54 @@ repetir essa comparação.
   - fluxo distribuído validado: 2 parciais `--binary` + `merge` ==
     run único; faixas desalinhadas/ímpares idênticas entre blocos
 
+- **(2026-06-25) Itens 2–10 + correção de geração de PI** — todos os itens
+  pendentes implementados e validados. Resumo das medições (12 cores,
+  `cargo build --release`, comparação contra o binário em `HEAD`):
+  - **Itens 2–4 (kernel)**: `compute_joint_counts` em árvore de máscaras,
+    `eval_output_words` sem cópias (inversão inline via XOR) e
+    `compute_majority_words` sem alocações (somador em registradores). Saídas
+    byte-idênticas ao código antigo. bench40 (fanin 2–4) 2^23: 1003 ms →
+    635 ms (1,6×); bench de fanin 5–8 2^20: 9236 ms → 1870 ms (**4,9×**),
+    confirmando o ganho ~n/2× do laço quente.
+  - **Item 5 (modo full, `expand_tt` em nível de word)**: inserção de uma
+    variável por vez (duplicação de blocos para `p ≥ 6`, butterfly Morton em
+    u128 para `p < 6`). Circuito de 24 PIs/suporte-máx 24: full 227 ms →
+    38 ms (**5,9×**), byte-idêntico.
+  - **Item 6**: `gen_pi_word`/`STANDARD_PI_WORDS` movidos para `shared.rs` e
+    compartilhados entre full e chunk; `resolve_fanin_tt` retorna `Cow` (borrow
+    quando o suporte casa). Full byte-idêntico.
+  - **Itens 7–8 (merge/energy streaming)**: `merge_partials` valida só os
+    cabeçalhos numa primeira passada e acumula um arquivo por vez (no máximo um
+    `PartialData` vivo); `energy` pula records cujo `gate_id` não é o alvo sem
+    descomprimir LZ4. Merge de faixas desalinhadas == run único; energia pelo
+    caminho de skip == valor do merge.
+  - **Item 9 (`run_parallel_chunks.py`)**: `ThreadPoolExecutor` com
+    `--max-workers` (default = nº de CPUs) e `RAYON_NUM_THREADS = cores //
+    max_workers` exportado aos filhos, evitando oversubscription.
+  - **Item 10 (guard-rails)**: teto `MAX_GATE_ARITY = 28` no parser
+    (`circuit.rs`) e em `checked_histogram_len`; estimativa de memória do modo
+    full em `app.rs` (com bypass `CIRCUIT_SIM_FORCE_MEM`); erro amigável quando
+    o JSON está no esquema legado (node com `op`, sem `fanout`) — testado em
+    `sin.json`.
+  - **Correção de bug pré-existente em `gen_pi_word`** (descoberta ao validar o
+    fluxo distribuído): para PI em posição de bit `j ≥ 6`, a versão antiga
+    devolvia uma palavra constante, assumindo `base` alinhado a 64. Com
+    `--start` desalinhado ou `--block-size` não múltiplo de 64 (ambos gerados
+    pelo `run_parallel_chunks.py`), a palavra cruza um flip do bit `j` e as
+    contagens ficavam silenciosamente erradas para circuitos com ≥ 7 PIs. A
+    nova versão calcula a palavra correta (duas corridas contíguas separadas no
+    flip); teste de regressão bit-a-bit em `shared.rs`. Após a correção, o merge
+    desalinhado passou a ser idêntico ao run único.
+
 ---
 
 ## Itens pendentes
 
-### Item 2 — Kernel: árvore de máscaras em `compute_joint_counts`
+> **Status (2026-06-25): todos concluídos.** As descrições abaixo são mantidas
+> como registro do problema/solução; o resumo das medições está na seção
+> "Já implementado".
+
+### Item 2 — Kernel: árvore de máscaras em `compute_joint_counts` ✅
 
 **Prioridade: alta. Esforço: baixo. Ganho: ~n/2× no laço mais quente (3-5×
 para fanin típico de 3-5).**
@@ -98,7 +141,7 @@ sinais aleatórios para n = 1..10, incluindo último word parcial.
 
 ---
 
-### Item 3 — Kernel: eliminar cópias em `eval_output_words`
+### Item 3 — Kernel: eliminar cópias em `eval_output_words` ✅
 
 **Prioridade: alta. Esforço: baixo. Ganho: elimina alocações + memcpy de
 todos os operandos em toda avaliação de fanout.**
@@ -126,7 +169,7 @@ obrigatório.
 
 ---
 
-### Item 4 — Kernel: `compute_majority_words` sem alocações intermediárias
+### Item 4 — Kernel: `compute_majority_words` sem alocações intermediárias ✅
 
 **Prioridade: média. Esforço: baixo.**
 
@@ -146,7 +189,7 @@ com padrões aleatórios.
 
 ---
 
-### Item 5 — Modo full: `expand_tt` em nível de word
+### Item 5 — Modo full: `expand_tt` em nível de word ✅
 
 **Prioridade: média (alta se o modo full for usado com frequência).
 Esforço: médio. Ganho: full deixou de ser 2× mais lento que chunk no
@@ -181,7 +224,7 @@ comparação full vs chunk normalizada do baseline.
 
 ---
 
-### Item 6 — Modo full: não materializar TTs de PI; evitar clones
+### Item 6 — Modo full: não materializar TTs de PI; evitar clones ✅
 
 **Prioridade: média. Esforço: baixo.**
 
@@ -211,7 +254,7 @@ tempo e RSS do full no benchmark de 24 PIs.
 
 ---
 
-### Item 7 — Merge streaming de parciais
+### Item 7 — Merge streaming de parciais ✅
 
 **Prioridade: alta para o fluxo de 45 bits. Esforço: baixo.**
 
@@ -238,7 +281,7 @@ arquivo por vez). A validação de schema por arquivo já existe
 
 ---
 
-### Item 8 — `energy`: pular records sem decodificar
+### Item 8 — `energy`: pular records sem decodificar ✅
 
 **Prioridade: média. Esforço: trivial.**
 
@@ -260,7 +303,7 @@ parciais grandes.
 
 ---
 
-### Item 9 — `run_parallel_chunks.py`: pool de workers e controle de threads
+### Item 9 — `run_parallel_chunks.py`: pool de workers e controle de threads ✅
 
 **Prioridade: baixa — com o Item 1 implementado, um único processo já usa
 todos os cores e tem memória limitada pelo bloco; o script só faz sentido
@@ -289,7 +332,7 @@ merge é idêntico ao de uma execução única.
 
 ---
 
-### Item 10 — Guard-rails adicionais
+### Item 10 — Guard-rails adicionais ✅
 
 **Prioridade: baixa. Esforço: trivial cada um.**
 
@@ -321,6 +364,131 @@ merge é idêntico ao de uma execução única.
    45 bits entre máquinas.
 3. **Itens 4, 5, 6** (majority, modo full) — conforme o uso do modo full.
 4. **Itens 9 + 10** (script e guard-rails).
+
+---
+
+# Revisão 2026-07-02 — foco em síntese (IWLS2026)
+
+Revisão orientada ao uso do simulador dentro do fluxo de síntese direta do
+`PLANO_SINTESE_IWLS2026.md` (n ≤ 16 PIs, nós multi-saída com fanout-garbage
+nativo, entropia recalculada repetidamente por porta). Baseline medido antes
+das mudanças: modo full com 16 PIs / 2000 gates = ~12 ms de compute por
+invocação (adequado como verificador final); **1 nó com 22 saídas = 10 s e
+86 MB sozinho** (explosão 2^n_outputs, inviabiliza fanout-garbage).
+
+## Já implementado (2026-07-02)
+
+- **Item S1 — `output_joint` por pushforward (chunk e full)**: cada saída é
+  função determinística do padrão conjunto de fanin, então o histograma de
+  saída é derivado do de entrada mapeando cada padrão uma única vez
+  (`pushforward_output_joint` em `sim/shared.rs`), em vez de contado sobre os
+  words dos sinais de saída (que custava O(2^n_outputs) por 64 vetores).
+  Custo: O(2^n_inputs × Σ|inputs dos fanouts|) por gate, **uma vez por run**,
+  independente do `count` e de 2^n_outputs (exceto a alocação densa final).
+  No chunk, os blocos passaram a acumular **apenas** histogramas de entrada;
+  os de saída são materializados uma vez após o reduce (removendo o fator
+  `threads ×` da memória de saída — estimativas em `app.rs` atualizadas).
+  Índices repetidos em `input` (ex.: XOR(x,x)) são tratados posicionalmente,
+  idêntico ao kernel de words. **Medições (12 cores):**
+  - nó de 16 fanins com 22 saídas: **10,0 s → 91 ms** (110×); RSS 86 → 29 MB;
+    o custo restante é o lado de entrada (fanin 16), não as saídas
+  - 16 PIs / 2000 gates, modo full: saída **byte-idêntica** ao binário antigo
+  - fluxo distribuído: 2 partials + `merge` == run único (records idênticos)
+  - teste diferencial novo em `shared.rs` (pushforward vs contagem por words
+    para todos os ops, inversões, multi-saída e índices duplicados) e teste
+    de nó multi-saída com valores calculados à mão em `chunk.rs`
+
+- **Item S2 — validação de `suport`/`level`/referências no parser + asserts
+  reais em `expand_tt`**: o parser (`circuit.rs`, agora com `parse_circuit`
+  testável a partir de string) valida ids únicos e sem colisão com PIs,
+  referências de fanin existentes (com índice de saída válido; PIs só saída
+  0), níveis estritos (fanin sempre de nível menor — dependência intra-nível
+  era inconsistente: funcionava ou não conforme a ordem no chunk e panicava
+  no full), `suport` como conjunto de PIs sem duplicatas cobrindo cada PI
+  lido e o `suport` de cada fanin, POs conhecidos e fanouts com ≥ 1 entrada.
+  Em `full.rs`, `expand_tt` deixou de aceitar suportes de mesmo tamanho como
+  no-op (retornava a tabela **reinterpretada sobre variáveis erradas, sem
+  erro, inclusive em debug**) — agora exige igualdade real e o check de
+  subconjunto virou `assert!` também em release. 13 testes novos de parser +
+  2 de `expand_tt`. Motivação: JSON gerado por síntese com `suport` errado
+  produzia entropia silenciosamente errada no modo full (demonstrado na
+  revisão); agora é erro de carga.
+
+**Nota residual do S1**: a materialização final do `output_joint` continua
+densa (2^n_outputs × 8 B, uma vez por gate) porque o relatório de texto e o
+formato binário v5 indexam por padrão denso. Com `MAX_GATE_ARITY = 28` um nó
+extremo ainda aloca 2 GiB no fim do run (e o relatório JSON correspondente é
+gigante). Se a síntese produzir nós com > ~24 saídas, será preciso
+representação esparsa nos formatos de saída — decisão de formato, não de
+kernel; o tempo de simulação já não depende mais de 2^n_outputs.
+
+- **Item S3 (2026-07-02) — API de biblioteca + modo servidor ✅**
+  Implementado em quatro camadas:
+  1. **Erros tipados**: `parse_circuit(&str)`/`load_circuit` retornam
+     `Result<_, String>` (todas as validações do parser viraram `Err` em vez
+     de `panic!`); novo `src/api.rs` com `simulate(&Circuit, &SimOptions) ->
+     Result<Vec<NodeResult>, String>` concentrando resolução de modo, checks
+     de faixa e os guards de memória (movidos de `app.rs`, agora `Result` e
+     com `enforce_memory` desligável por chamada). A CLI converte `Err` em
+     exit com mensagem limpa.
+  2. **API pública**: re-exports no `lib.rs` (`parse_circuit`, `simulate`,
+     `SimMode`/`SimOptions`, `process_circuit`, `simulate_chunk`,
+     `pushforward_output_joint`, `entropy`/`local_entropy`/`total_entropy`,
+     `NodeResult`).
+  3. **Simulação sem relatório**: flag `--no-report` na CLI; o servidor nunca
+     escreve em disco.
+  4. **Modo servidor** (`circuit_sim serve`, novo `src/server.rs`): JSONL em
+     stdin/stdout — `ping`, `sim` (circuito embutido no request, modos
+     auto/full/chunk, `per_gate` devolve energia/entropias por gate) e
+     `exit`. Erros de validação/memória e panics internos (via
+     `catch_unwind`) viram `{"ok":false,"error":...}` sem derrubar o
+     servidor. Protocolo documentado no README.
+
+  **Python**: novo `circuitropy/iron_server.py` (`IronSimServer`, thread-safe,
+  start lazy, restart automático, singleton `shared_server()`).
+  `update_entropy()` usa o servidor automaticamente quando
+  `save_entropy=False` (sem processo novo, sem arquivo temporário, sem
+  relatório; `CIRCUITROPY_NO_SERVER=1` força o caminho legado, que continua
+  intacto e é usado com `save_entropy=True` para gerar partials). Novo método
+  `Circuitropy.gate_energies(detailed=False)`: uma simulação → energia de
+  todas as portas de uma vez, sem partials. **Medições:** c11_3 (31 nodes,
+  7 PIs) 3,22 → 0,62 ms/avaliação (5,2×); c11_8 (81 nodes, 17 PIs) 5,1 →
+  1,4 ms (3,5×); entropia idêntica ao caminho legado (o servidor devolve o
+  f64 completo; o legado parseava stdout com 6 casas); `gate_energies` ==
+  `energy_in` para todos os gates. 45 testes Rust (7 novos de api/server).
+
+## Itens pendentes (revisão 2026-07-02)
+
+### Item S4 — Oráculo incremental: cache de TTs globais + re-simulação por TFO
+
+**Prioridade: média (alta se o sintetizador não mantiver contabilidade
+própria). Esforço: alto. Dependia do S3 (concluído em 2026-07-02): a base
+natural é estender o modo servidor com comandos `load`/`edit`/`energy`
+mantendo estado entre requests, ou usar a API Rust diretamente.**
+
+**Problema.** Recomputar entropia após uma edição local re-simula o circuito
+inteiro. Mas a contribuição `H(joint fanin) − H(joint fanout)` de um gate
+depende só das TTs dos seus fanins; uma edição local só altera as
+contribuições dos gates no **TFO** (transitive fanout) da edição. Com n ≤ 16,
+a TT global de qualquer sinal ocupa ≤ 8 KiB — cabe manter todas vivas.
+
+**Solução.**
+1. Estrutura persistente entre consultas: TT global (2^n bits) por saída de
+   nó, mais `input_joint`/entropia por gate.
+2. Em `add_gate`/`remove_gate`/`replace_gate`: recomputar TTs apenas no TFO
+   do nó editado (BFS pelos consumidores), refazer `input_joint` (via
+   `compute_joint_counts` sobre as TTs) e `output_joint` (via pushforward) só
+   dos gates cujas TTs de fanin mudaram; atualizar o S total pela diferença.
+3. Custo por edição: O(|TFO| × 2^n/64 × fanin médio) — microssegundos para
+   n ≤ 16 em circuitos de milhares de gates; adicionar gate novo na fronteira
+   custa só o próprio gate (TFO vazio).
+4. Hash estrutural por gate (op, fanins canônicos, inversões) em vez do FNV
+   do texto do JSON, para memoizar sinais idênticos entre candidatos e
+   invalidar partials de forma semântica em vez de textual.
+
+**Validação.** Equivalência exata (contagens inteiras) entre o caminho
+incremental e `process_circuit` do zero após sequências aleatórias de
+edições; benchmark de edições/s num circuito de 2000 gates.
 
 ## Estimativa de impacto para 2^45 (atualizada após o Item 1)
 

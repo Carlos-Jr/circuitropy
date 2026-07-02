@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::circuit::Circuit;
 use crate::sim::shared::{
-    compute_gate_refcounts, compute_joint_counts, eval_output_words, last_word_mask_from_total,
-    release_refcount, NodeResult,
+    compute_gate_refcounts, compute_joint_counts, eval_output_words, gen_pi_word,
+    last_word_mask_from_total, pushforward_output_joint, release_refcount, NodeResult,
 };
 
 /// Default number of truth-table vectors per block: at 2^20 vectors one
@@ -19,30 +19,6 @@ pub const DEFAULT_BLOCK_VECTORS: u64 = 1 << 20;
 /// Auto-tuning never shrinks blocks below this (2 KiB per signal); smaller
 /// blocks pay more in per-block setup than they gain in parallelism.
 pub const MIN_AUTO_BLOCK_VECTORS: u64 = 1 << 14;
-
-const STANDARD_PI_WORDS: [u64; 6] = [
-    0xAAAA_AAAA_AAAA_AAAA,
-    0xCCCC_CCCC_CCCC_CCCC,
-    0xF0F0_F0F0_F0F0_F0F0,
-    0xFF00_FF00_FF00_FF00,
-    0xFFFF_0000_FFFF_0000,
-    0xFFFF_FFFF_0000_0000,
-];
-
-#[inline]
-fn gen_pi_word(base: u64, j: u32) -> u64 {
-    if j >= 6 {
-        if (base >> j) & 1 == 1 {
-            !0u64
-        } else {
-            0u64
-        }
-    } else {
-        let period = 1u32 << (j + 1);
-        let phase = (base % period as u64) as u32;
-        STANDARD_PI_WORDS[j as usize].rotate_right(phase)
-    }
-}
 
 /// Resolve a fanin signal to a word-vector reference.
 fn resolve_fanin_sig<'a>(
@@ -130,13 +106,24 @@ pub fn estimate_peak_live_vectors(circuit: &Circuit) -> usize {
     peak
 }
 
-/// Bytes of one full set of per-gate joint histograms — the accumulator each
-/// worker thread keeps while folding block results.
-pub fn result_histogram_bytes(circuit: &Circuit) -> u128 {
+/// Bytes of one full set of per-gate joint input histograms — the accumulator
+/// each worker thread keeps while folding block results. Output histograms are
+/// derived once from the merged input histograms and never live per thread.
+pub fn input_histogram_bytes(circuit: &Circuit) -> u128 {
     circuit
         .gates
         .values()
-        .map(|g| ((1u128 << g.fanin.len()) + (1u128 << g.fanout.len())) * 8)
+        .map(|g| (1u128 << g.fanin.len()) * 8)
+        .sum()
+}
+
+/// Bytes of the final per-gate joint output histograms, materialized once at
+/// the end of the run (pushforward of the merged input histograms).
+pub fn output_histogram_bytes(circuit: &Circuit) -> u128 {
+    circuit
+        .gates
+        .values()
+        .map(|g| (1u128 << g.fanout.len()) * 8)
         .sum()
 }
 
@@ -228,20 +215,29 @@ pub fn simulate_chunk(
             },
         );
 
-    merged.unwrap_or_default()
+    let mut results = merged.unwrap_or_default();
+
+    // Blocks only count joint input patterns; every output is a deterministic
+    // function of the fanin pattern, so the joint output histogram is derived
+    // once here from the merged input histogram.
+    results.par_iter_mut().for_each(|r| {
+        let g = &circuit.gates[&r.gate_id];
+        r.output_joint = pushforward_output_joint(&g.fanout, r.n_inputs, &r.input_joint);
+    });
+
+    results
 }
 
 /// Sum `src` histograms into `dst`. Both come from `simulate_block` over the
-/// same circuit, so they are sorted by gate_id with identical schemas.
+/// same circuit, so they are sorted by gate_id with identical schemas. Only
+/// input histograms exist at this stage (output histograms are derived after
+/// the reduce).
 fn accumulate_results(dst: &mut [NodeResult], src: &[NodeResult]) {
     debug_assert_eq!(dst.len(), src.len());
     for (d, s) in dst.iter_mut().zip(src.iter()) {
         debug_assert_eq!(d.gate_id, s.gate_id);
         d.total += s.total;
         for (x, &y) in d.input_joint.iter_mut().zip(s.input_joint.iter()) {
-            *x += y;
-        }
-        for (x, &y) in d.output_joint.iter_mut().zip(s.output_joint.iter()) {
             *x += y;
         }
     }
@@ -310,8 +306,6 @@ fn simulate_block(
                 .collect();
 
             let input_joint = compute_joint_counts(&fanin_sigs, n_words, count);
-            let output_refs: Vec<&[u64]> = output_tts.iter().map(|t| t.as_slice()).collect();
-            let output_joint = compute_joint_counts(&output_refs, n_words, count);
 
             results.push(NodeResult {
                 gate_id: g.id,
@@ -319,7 +313,8 @@ fn simulate_block(
                 n_outputs: output_tts.len(),
                 total: count,
                 input_joint,
-                output_joint,
+                // Derived from the merged input histogram after the reduce.
+                output_joint: Vec::new(),
             });
 
             drop(fanin_sigs);
@@ -415,6 +410,60 @@ mod tests {
         // Unaligned start with odd block size.
         let tail = simulate_chunk(&circuit, 1, 3, 3);
         assert_eq!(simulate_chunk(&circuit, 1, 3, 2), tail);
+    }
+
+    #[test]
+    fn multi_output_gate_output_joint_matches_hand_computed_counts() {
+        // Node 3 over PIs 1 (MSB), 2: outputs [AND, wire(PI1), NOT PI2].
+        // Truth table rows (PI1, PI2): 00, 01, 10, 11 →
+        //   output patterns (AND, PI1, !PI2): 001, 000, 011, 110 → q = 1, 0, 3, 6.
+        let gate3 = Gate {
+            id: 3,
+            fanin: vec![(1, 0), (2, 0)],
+            fanout: vec![
+                FanoutEntry {
+                    input_indices: vec![0, 1],
+                    invert: vec![false, false],
+                    op: Op::And,
+                },
+                FanoutEntry {
+                    input_indices: vec![0],
+                    invert: vec![false],
+                    op: Op::Wire,
+                },
+                FanoutEntry {
+                    input_indices: vec![1],
+                    invert: vec![true],
+                    op: Op::Wire,
+                },
+            ],
+            support: vec![1, 2],
+        };
+        let mut gates = HashMap::new();
+        gates.insert(3, gate3);
+        let mut levels = BTreeMap::new();
+        levels.insert(1, vec![3]);
+        let circuit = Circuit {
+            pis: vec![1, 2],
+            pos: vec![3],
+            pi_set: [1, 2].into_iter().collect(),
+            gates,
+            max_level: 1,
+            levels,
+        };
+
+        let results = simulate_chunk(&circuit, 0, 4, 4);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].n_outputs, 3);
+        assert_eq!(results[0].input_joint, vec![1, 1, 1, 1]);
+        let mut want = vec![0u64; 8];
+        want[1] = 1;
+        want[0] = 1;
+        want[3] = 1;
+        want[6] = 1;
+        assert_eq!(results[0].output_joint, want);
+        // Split blocks must agree with the single-block run.
+        assert_eq!(simulate_chunk(&circuit, 0, 4, 1), results);
     }
 
     #[test]

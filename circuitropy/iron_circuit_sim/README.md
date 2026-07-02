@@ -95,8 +95,18 @@ When another node references this node, it uses `[4, output_index]` in its `fani
 
 - Indices in `fanout[*].input` must be valid positions within the same node's `fanin`
 - `fanout[*].invert` must have the same size as `fanout[*].input`
+- Every `fanout` entry must have at least 1 input
 - When `op` is `"-"`, `input` must have exactly 1 element
 - When `op` is `"M"`, `input` must have an odd number of elements
+- Node ids must be unique and must not collide with PI ids; `pis` has no duplicates
+- Every `fanin` reference must point at an existing PI or node; PI references
+  use output index `0` and node references use a valid output index
+- Levels start at `1` and every fanin must come from a strictly lower level
+  (same-level dependencies are rejected in both modes)
+- `suport` must be a duplicate-free set of PI ids containing every PI the node
+  reads directly and the `suport` of every fanin node. This is enforced because
+  full mode sizes and reindexes truth tables by `suport`: an undeclared
+  dependency would silently produce wrong counts instead of failing
 
 ## Simulation modes
 
@@ -156,9 +166,12 @@ Rules:
 ### Simulation
 
 ```bash
-circuit_sim <input.json> [-o states.txt] [--mode auto|full|chunk] \
+circuit_sim <input.json> [-o states.txt] [--no-report] [--mode auto|full|chunk] \
   [--start <u64>] [--count <u64>] [--block-size <u64>] [--binary <partial.bin>]
 ```
+
+`--no-report` skips writing the state-counts file; the process still prints
+`total_circuit_entropy` on stdout. Useful when only the total matters.
 
 Examples:
 
@@ -204,6 +217,56 @@ cargo run --release -- energy 42 part_0.bin part_1.bin --json
 The command reads the new binary partial format, merges only the requested gate
 counts, and returns `H(input_joint) - H(output_joint)` for that gate. It does
 not simulate the circuit.
+
+### Server mode (repeated evaluations)
+
+```bash
+circuit_sim serve
+```
+
+Starts a long-lived JSONL server on stdin/stdout for repeated in-process
+evaluations (e.g. a synthesis loop) without paying process spawn + temp file +
+report parsing per call. One JSON request per line, one JSON response per line
+(flushed after every request):
+
+```text
+{"cmd":"ping"}
+  → {"ok":true,"pong":true,"version":"0.1.0"}
+{"cmd":"sim","circuit":{...overview JSON...},"mode":"auto|full|chunk",
+ "start":u64?,"count":u64?,"block_size":u64?,"per_gate":bool?,"force_memory":bool?}
+  → {"ok":true,"total_entropy":f64,"n_nodes":n,"n_pis":k,
+     "nodes":[{"gate","n_inputs","n_outputs","total",
+               "input_entropy","output_entropy","energy"}...]?}
+{"cmd":"exit"}
+  → {"ok":true,"bye":true}
+```
+
+- `mode` defaults to `auto`: full when the largest support is ≤ 25, otherwise
+  a whole-table chunk sweep
+- `nodes` is included only when `per_gate` is true; `energy` is
+  `H(input_joint) − H(output_joint)` per gate
+- any error (parse, validation, memory guard, internal panic) is reported as
+  `{"ok":false,"error":"..."}` without killing the server
+- the Python wrapper (`circuitropy.iron_server.IronSimServer` /
+  `Circuitropy.update_entropy` / `Circuitropy.gate_energies`) uses this mode
+  automatically
+
+### Rust library API
+
+The crate is also usable as a library, without any disk I/O:
+
+```rust
+use circuit_sim::{parse_circuit, simulate, total_entropy, SimMode, SimOptions};
+
+let (circuit, _hash) = parse_circuit(&json_text)?; // Result<_, String>
+let results = simulate(&circuit, &SimOptions { mode: SimMode::Auto, ..Default::default() })?;
+let s = total_entropy(&results);
+```
+
+`parse_circuit`, `simulate` and the memory guards return `Result` instead of
+exiting the process; `load_circuit`, `process_circuit`, `simulate_chunk`,
+`pushforward_output_joint`, `entropy`, `local_entropy` and `NodeResult` are
+also re-exported at the crate root.
 
 ## Generated outputs
 
@@ -314,9 +377,18 @@ The evaluation kernel (`eval_output_words`) is generalized for N inputs:
 - Applies per-input inversion as indicated in the `fanout`
 - Computes the operation (`AND`, `OR`, `XOR`, `Majority`, `Wire`)
 - Counts the 2^N joint input combinations via popcount
-- Counts the 2^M joint output combinations for multi-output nodes
 
 For `Majority` with arbitrary odd N inputs, it uses a word-level adder tree to efficiently compute the threshold.
+
+The joint **output** distribution is never counted over the output signal
+words. Every output is a deterministic function of the node's joint fanin
+pattern, so `output_joint` is derived as the pushforward of `input_joint`:
+each input pattern is mapped to its output pattern once and the counts are
+moved. This costs O(2^n_inputs) per node — independent of the number of
+simulated vectors and of 2^n_outputs — so nodes with many outputs (e.g. wide
+fanout-garbage nodes) no longer blow up simulation time. In chunk mode, blocks
+accumulate only input histograms; the output histograms are materialized once
+after the final reduce.
 
 ### 5. Memory management
 

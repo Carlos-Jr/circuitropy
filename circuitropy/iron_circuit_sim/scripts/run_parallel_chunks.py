@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -29,6 +30,16 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("json_path", help="Path to the circuit JSON file")
     parser.add_argument("num_chunks", type=int, help="Number of parallel chunks")
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        help=(
+            "Maximum simulator processes running at once "
+            "(default: number of CPUs). Each process gets "
+            "RAYON_NUM_THREADS = cores // max_workers."
+        ),
+    )
     parser.add_argument(
         "--keep-temp",
         action="store_true",
@@ -104,15 +115,32 @@ def parse_entropy(merge_stdout: str) -> str:
     return match.group(1)
 
 
+def resolve_worker_counts(num_chunks: int, requested_workers: int | None) -> tuple[int, int]:
+    """Pick how many chunk processes run concurrently and how many rayon threads
+    each gets, so total threads stay near the core count instead of
+    oversubscribing (N processes x all cores)."""
+    cores = os.cpu_count() or 1
+    default_workers = cores
+    max_workers = requested_workers if requested_workers is not None else default_workers
+    if max_workers < 1:
+        raise SystemExit("--max-workers must be a positive integer")
+    # Never spawn more workers than there is work for.
+    max_workers = min(max_workers, num_chunks)
+    rayon_threads = max(1, cores // max_workers)
+    return max_workers, rayon_threads
+
+
 def run_parallel_chunks(
     sim_bin: Path,
     repo_root: Path,
     json_path: Path,
     num_chunks: int,
+    max_workers_arg: int | None,
     keep_temp: bool,
 ) -> int:
     metadata = load_metadata(json_path)
     plan = build_chunk_plan(metadata["pis"], num_chunks)
+    max_workers, rayon_threads = resolve_worker_counts(num_chunks, max_workers_arg)
 
     json_stem = json_path.stem
     merged_output = repo_root / f"{json_stem}.chunks-{num_chunks}.merged.txt"
@@ -121,17 +149,21 @@ def run_parallel_chunks(
     success = False
     simulation_started = time.perf_counter()
 
-    try:
-        processes: list[tuple[subprocess.Popen[str], Path, object]] = []
-        part_files: list[Path] = []
+    # Children inherit a thread budget so the pool does not oversubscribe.
+    child_env = dict(os.environ)
+    child_env["RAYON_NUM_THREADS"] = str(rayon_threads)
+    print(
+        f"Despachando {num_chunks} chunks com até {max_workers} processos "
+        f"simultâneos (RAYON_NUM_THREADS={rayon_threads}).",
+        file=sys.stderr,
+    )
 
-        for chunk_idx, chunk_start, chunk_count in plan:
-            part_file = temp_dir / f"chunk_{chunk_idx}.bin"
-            log_file = temp_dir / f"chunk_{chunk_idx}.log"
-            part_files.append(part_file)
-
-            log_handle = log_file.open("w", encoding="utf-8")
-            proc = subprocess.Popen(
+    def run_one_chunk(task: tuple[int, int, int]) -> tuple[int, Path]:
+        chunk_idx, chunk_start, chunk_count = task
+        part_file = temp_dir / f"chunk_{chunk_idx}.bin"
+        log_file = temp_dir / f"chunk_{chunk_idx}.log"
+        with log_file.open("w", encoding="utf-8") as log_handle:
+            completed = subprocess.run(
                 [
                     str(sim_bin),
                     str(json_path),
@@ -150,15 +182,20 @@ def run_parallel_chunks(
                 stderr=subprocess.STDOUT,
                 text=True,
                 cwd=repo_root,
+                env=child_env,
             )
-            processes.append((proc, log_file, log_handle))
+        return completed.returncode, log_file
+
+    try:
+        part_files: list[Path] = [
+            temp_dir / f"chunk_{chunk_idx}.bin" for chunk_idx, _, _ in plan
+        ]
 
         failed_logs: list[Path] = []
-        for proc, log_file, log_handle in processes:
-            return_code = proc.wait()
-            log_handle.close()
-            if return_code != 0:
-                failed_logs.append(log_file)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for return_code, log_file in pool.map(run_one_chunk, plan):
+                if return_code != 0:
+                    failed_logs.append(log_file)
 
         if failed_logs:
             print(f"Pelo menos um chunk falhou. Os logs estão em: {temp_dir}", file=sys.stderr)
@@ -209,7 +246,14 @@ def main() -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
     sim_bin = build_or_find_binary(repo_root)
-    return run_parallel_chunks(sim_bin, repo_root, json_path, args.num_chunks, args.keep_temp)
+    return run_parallel_chunks(
+        sim_bin,
+        repo_root,
+        json_path,
+        args.num_chunks,
+        args.max_workers,
+        args.keep_temp,
+    )
 
 
 if __name__ == "__main__":

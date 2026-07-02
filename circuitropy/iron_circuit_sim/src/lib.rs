@@ -1,10 +1,21 @@
-//! Objetivo: expor a organizacao modular da aplicacao de simulacao.
-//! Entradas: comandos parseados da CLI e arquivos de circuito/partials no disco.
-//! Saidas: funcoes reutilizaveis para executar simulacao, merge e relatorios.
+//! Objetivo: expor a organizacao modular e a API publica da simulacao.
+//! Entradas: comandos parseados da CLI e circuitos parseados de JSON.
+//! Saidas: funcoes reutilizaveis para executar simulacao, merge, servidor e relatorios.
 
+pub mod api;
 pub mod app;
 pub mod circuit;
 pub mod cli;
 pub mod io;
+pub mod server;
 pub mod sim;
 pub mod stats;
+
+// Public library surface: parse a circuit from JSON text, simulate it in any
+// mode without touching disk, and turn joint counts into entropies.
+pub use api::{max_support_len, simulate, SimMode, SimOptions, AUTO_FULL_MAX_SUPPORT};
+pub use circuit::{load_circuit, parse_circuit, Circuit, FanoutEntry, Gate, Op, MAX_GATE_ARITY};
+pub use sim::chunk::simulate_chunk;
+pub use sim::full::process_circuit;
+pub use sim::shared::{pushforward_output_joint, NodeResult};
+pub use stats::{entropy, local_entropy, total_entropy};

@@ -8,6 +8,7 @@ pub enum Command {
     Sim(SimArgs),
     Merge(MergeArgs),
     Energy(EnergyArgs),
+    Serve,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,7 @@ pub enum SimulationMode {
 pub struct SimArgs {
     pub input: String,
     pub output: String,
+    pub no_report: bool,
     pub binary_out: Option<String>,
     pub mode: SimulationMode,
     pub start: Option<u64>,
@@ -60,12 +62,17 @@ pub fn parse_args() -> Command {
 
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  circuit_sim <input.json> [-o out.txt] [--mode auto|full|chunk]\n             \
+            "Usage:\n  circuit_sim <input.json> [-o out.txt] [--no-report] [--mode auto|full|chunk]\n             \
              [--start <u64>] [--count <u64>] [--block-size <u64>] [--binary <partial.bin>]\n  \
              circuit_sim merge <p1.bin> [p2.bin …] [-o out.txt]\n  \
-             circuit_sim energy <gate_id> <p1.bin> [p2.bin …] [--json]"
+             circuit_sim energy <gate_id> <p1.bin> [p2.bin …] [--json]\n  \
+             circuit_sim serve"
         );
         std::process::exit(1);
+    }
+
+    if args[1] == "serve" {
+        return Command::Serve;
     }
 
     if args[1] == "merge" {
@@ -120,6 +127,7 @@ pub fn parse_args() -> Command {
 
     let input = args[1].clone();
     let mut output = String::from("states.txt");
+    let mut no_report = false;
     let mut binary_out: Option<String> = None;
     let mut mode = SimulationMode::Auto;
     let mut start: Option<u64> = None;
@@ -132,6 +140,9 @@ pub fn parse_args() -> Command {
             "-o" | "--output" => {
                 i += 1;
                 output = args[i].clone();
+            }
+            "--no-report" => {
+                no_report = true;
             }
             "--binary" => {
                 i += 1;
@@ -168,6 +179,7 @@ pub fn parse_args() -> Command {
     Command::Sim(SimArgs {
         input,
         output,
+        no_report,
         binary_out,
         mode,
         start,
