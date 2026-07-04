@@ -50,6 +50,68 @@ details = tb.energy_in(42, detailed=True)
 Call `update_entropy(chunks=N, save_entropy=True)` first. Without saved partials,
 `energy_in()` raises an error explaining the required call.
 
+## Per-gate energies in one simulation
+
+`gate_energies()` returns the entropy difference of **every** gate from a
+single run on the persistent server — no partial files needed. It also
+refreshes `tb.entropy`.
+
+```python
+energies = tb.gate_energies()               # {gate_id: energy}
+details = tb.gate_energies(detailed=True)   # adds input/output entropies, arities
+```
+
+Prefer `gate_energies()` when all gates matter; prefer
+`update_entropy(save_entropy=True)` + `energy_in()` when partials must be kept
+on disk (e.g. distributed runs).
+
+## Entropy profile by level
+
+`entropy_by_level()` groups per-gate losses by topological level, answering
+*where in the depth* the circuit destroys information:
+
+```python
+stats = tb.entropy_by_level()
+for level, s in stats.items():
+    print(level, s["energy"], s["gates"], s["mean"], s["max_gate"])
+```
+
+`plot_entropy_by_level()` renders the profile directly:
+
+```python
+tb.plot_entropy_by_level("profile.png", cumulative=True)   # bars + cumulative ΔH
+tb.plot_entropy_by_level("mean.svg", kind="line", agg="mean")
+```
+
+Both accept `energies=` to reuse a previous `gate_energies()` result instead of
+re-simulating, and the plot accepts `level_window=[start, end]` to restrict the
+view.
+
+For cross-circuit comparisons, request the columnar form — parallel lists that
+stack naturally into one figure or DataFrame:
+
+```python
+import matplotlib.pyplot as plt
+
+for tb in circuits:
+    a = tb.entropy_by_level(as_arrays=True)
+    plt.plot(a["levels"], a["mean"], marker="o", label=tb.file_name)
+plt.xlabel("Topological level"); plt.ylabel("Mean ΔH per gate (bits)")
+plt.legend(); plt.savefig("comparison.png")
+```
+
+The arrays are plain Python lists (JSON-serializable), so per-circuit profiles
+can be saved during a campaign and combined later.
+
+## Incremental sessions
+
+`tb.incremental()` starts an exact incremental entropy session preloaded with
+the circuit: global truth tables stay cached in a dedicated server process and
+each `add_gate`/`replace_gate`/`remove_gate` re-simulates only the affected
+cone (~0.1 ms per frontier edit), reporting the exact new total. Limited to 24
+primary inputs; see the [Public API](../api/circuitropy.md#incrementalthreadsnone)
+for the full session interface.
+
 ## Rust simulator dependency
 
 Before calling `update_entropy()`, build the simulator:
@@ -84,6 +146,13 @@ Chunks are dispatched in successive batches of `parallel_chunks` until all
 chunks have been processed. Chunk results are merged automatically. Temporary
 binary files are created and deleted in a system temp directory unless
 `save_entropy=True`.
+
+!!! note
+    Without `save_entropy`, the simulation runs on a persistent
+    `circuit_sim serve` process — no process spawn and no temporary files,
+    with identical results; `chunks`/`parallel_chunks` then only select full
+    vs chunk mode. Set `CIRCUITROPY_NO_SERVER=1` to force the legacy
+    subprocess path.
 
 To control chunking explicitly:
 

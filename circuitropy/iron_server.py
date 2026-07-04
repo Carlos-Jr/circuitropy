@@ -167,3 +167,145 @@ def shared_server() -> IronSimServer:
         if _shared_server is None:
             _shared_server = IronSimServer()
         return _shared_server
+
+
+def _normalize_fanin(fanin):
+    """Accept ``[src, ...]`` or ``[(src, out_idx), ...]``; bare ids mean output 0."""
+    normalized = []
+    for ref in fanin:
+        if isinstance(ref, int):
+            normalized.append([ref, 0])
+        else:
+            pair = list(ref)
+            if len(pair) == 1:
+                pair.append(0)
+            normalized.append([int(pair[0]), int(pair[1])])
+    return normalized
+
+
+def _normalize_fanout(fanout):
+    """Accept fanout dicts (``{"op","input","invert"?}``) or ``(op, input, invert?)`` tuples."""
+    normalized = []
+    for spec in fanout:
+        if isinstance(spec, dict):
+            op = spec["op"]
+            inputs = list(spec["input"])
+            invert = list(spec.get("invert") or [])
+        else:
+            op, inputs, *rest = spec
+            inputs = list(inputs)
+            invert = list(rest[0]) if rest else []
+        if not invert:
+            invert = [0] * len(inputs)
+        normalized.append(
+            {"op": op, "input": [int(i) for i in inputs], "invert": [int(v) for v in invert]}
+        )
+    return normalized
+
+
+class IronIncremental:
+    """Incremental entropy oracle backed by a dedicated ``circuit_sim serve``.
+
+    Keeps global truth tables and per-gate histograms cached inside the server
+    process; each edit re-simulates only the edited gate and its transitive
+    fanout, so entropy stays exact after every ``add_gate``/``replace_gate``/
+    ``remove_gate`` at a per-edit cost independent of the circuit size outside
+    the affected cone. Limited to circuits with at most 24 primary inputs.
+
+    Each instance owns its server process (sessions hold state, so they are
+    not shared). Use as a context manager or call :meth:`close`.
+
+    Example
+    -------
+    >>> inc = IronIncremental(pis=[1, 2, 3])
+    >>> inc.add_gate(10, [1, 2], [("&", [0, 1])])["energy"]
+    1.188721875540867
+    >>> inc.replace_gate(10, [1, 2], [("|", [0, 1])])["total_entropy"]
+    0.8112781244591328
+    """
+
+    def __init__(self, pis=None, pos=None, binary=None, threads=None):
+        self._srv = IronSimServer(binary=binary, threads=threads)
+        if pis is not None:
+            self.init(pis, pos or [])
+
+    @classmethod
+    def from_overview(cls, overview, binary=None, threads=None):
+        """Start a session preloaded with an existing overview dict."""
+        inc = cls(binary=binary, threads=threads)
+        inc.load(overview)
+        return inc
+
+    # -- session ---------------------------------------------------------
+
+    def init(self, pis, pos=()):
+        """Start an empty session over the given primary inputs."""
+        return self._srv.request(
+            {"cmd": "inc_init", "pis": [int(p) for p in pis], "pos": [int(p) for p in pos]}
+        )
+
+    def load(self, overview):
+        """Start a session from an overview dict (simulates it once)."""
+        return self._srv.request({"cmd": "inc_load", "circuit": overview})
+
+    # -- edits -------------------------------------------------------------
+
+    def add_gate(self, gate_id, fanin, fanout):
+        """Add a gate; returns ``{"energy", "total_entropy", "recomputed", ...}``."""
+        return self._srv.request(
+            {
+                "cmd": "inc_add",
+                "id": int(gate_id),
+                "fanin": _normalize_fanin(fanin),
+                "fanout": _normalize_fanout(fanout),
+            }
+        )
+
+    def replace_gate(self, gate_id, fanin, fanout):
+        """Replace a gate's definition; recomputes its transitive fanout."""
+        return self._srv.request(
+            {
+                "cmd": "inc_replace",
+                "id": int(gate_id),
+                "fanin": _normalize_fanin(fanin),
+                "fanout": _normalize_fanout(fanout),
+            }
+        )
+
+    def remove_gate(self, gate_id):
+        """Remove an unused gate (rejected while anything still reads it)."""
+        return self._srv.request({"cmd": "inc_remove", "id": int(gate_id)})
+
+    def set_pos(self, pos):
+        return self._srv.request({"cmd": "inc_set_pos", "pos": [int(p) for p in pos]})
+
+    # -- queries -----------------------------------------------------------
+
+    def total_entropy(self) -> float:
+        return float(self._srv.request({"cmd": "inc_total"})["total_entropy"])
+
+    def energy(self, gate_id) -> float:
+        return float(self._srv.request({"cmd": "inc_energy", "id": int(gate_id)})["energy"])
+
+    def energies(self) -> dict:
+        response = self._srv.request({"cmd": "inc_energies"})
+        return {int(n["gate"]): float(n["energy"]) for n in response["nodes"]}
+
+    def check(self) -> bool:
+        """Re-simulate from scratch inside the server and compare exactly."""
+        return bool(self._srv.request({"cmd": "inc_check"})["consistent"])
+
+    def overview(self, file_name="incremental") -> dict:
+        """Export the current circuit as an overview dict (valid input JSON)."""
+        return self._srv.request({"cmd": "inc_overview", "file_name": file_name})["circuit"]
+
+    # -- lifecycle -----------------------------------------------------------
+
+    def close(self):
+        self._srv.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()

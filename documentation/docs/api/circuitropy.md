@@ -79,6 +79,10 @@ the value.
 energy = tb.update_entropy(chunks=2, parallel_chunks=2)
 ```
 
+Without `save_entropy`, the simulation runs on a persistent `circuit_sim serve`
+process (no process spawn, no temporary files; results are identical). Set
+`CIRCUITROPY_NO_SERVER=1` to force the legacy subprocess path.
+
 Use `chunks=None` to force full mode when the circuit is small enough.
 Pass `save_entropy=True` in chunk mode to keep binary partials for later local
 gate queries:
@@ -108,6 +112,86 @@ details = tb.energy_in(42, detailed=True)
 With `detailed=False`, the return value is a `float`. With `detailed=True`, the
 return value includes `input_entropy`, `output_entropy`, `energy`, gate metadata,
 chunk metadata, and the saved partial paths.
+
+## `gate_energies(detailed=False)`
+
+Simulates once on the persistent server and returns the entropic energy of
+**every** gate — no partial files and no per-gate re-simulation. Also refreshes
+`self.entropy` with the total of the same run.
+
+```python
+energies = tb.gate_energies()                # {gate_id: energy}
+details = tb.gate_energies(detailed=True)    # {gate_id: {"energy", "input_entropy",
+                                             #   "output_entropy", "n_inputs",
+                                             #   "n_outputs", "total"}}
+```
+
+## `entropy_by_level(energies=None, as_arrays=False)`
+
+Aggregates per-gate entropy loss by topological level from a single
+simulation (via `gate_energies()`), or from precomputed `energies`.
+
+```python
+stats = tb.entropy_by_level()
+stats[3]["energy"]     # total ΔH of level 3 in bits
+stats[3]["gates"]      # number of nodes at level 3
+stats[3]["mean"]       # energy / gates
+stats[3]["max"]        # largest per-gate ΔH at the level
+stats[3]["max_gate"]   # gate id attaining the maximum
+```
+
+With `as_arrays=True`, the same data is returned in columnar form — parallel
+plain lists in ascending level order, JSON-serializable and directly accepted
+by matplotlib/numpy/pandas — convenient for stacking several circuits into one
+plot or DataFrame:
+
+```python
+arrays = tb.entropy_by_level(as_arrays=True)
+# {"levels": [...], "energy": [...], "gates": [...],
+#  "mean": [...], "max": [...], "max_gate": [...]}
+```
+
+Pass `energies=` (the result of `gate_energies()`, with or without
+`detailed=True`) to reuse a previous simulation instead of running a new one.
+
+## `plot_entropy_by_level(output_path, ...)`
+
+Renders the circuit's entropy-loss profile by topological level and saves the
+chart. Returns the full per-level statistics from `entropy_by_level()`.
+
+```python
+tb.plot_entropy_by_level("profile.png", cumulative=True)
+```
+
+Parameters:
+
+| Parameter | Description |
+|---|---|
+| `output_path` | Output image path (`.png`, `.svg`, `.pdf`, …). |
+| `kind` | `"bar"` (default) or `"line"`. |
+| `agg` | `"sum"` (default, total ΔH per level) or `"mean"` (ΔH per gate). |
+| `cumulative` | Overlay the cumulative fraction of total ΔH on a secondary axis (requires `agg="sum"`). |
+| `annotate_gates` | Write the gate count of each level above its bar. Defaults to `True`. |
+| `level_window` | Optional `[start, end]` list to limit displayed levels (view only). |
+| `energies` | Optional precomputed per-gate energies (see `entropy_by_level`). |
+| `figsize`, `dpi`, `title` | Figure size, resolution, and custom title. |
+
+## `incremental(threads=None)`
+
+Starts an incremental entropy session preloaded with this circuit, backed by a
+dedicated `circuit_sim serve` process. Edits (`add_gate` / `replace_gate` /
+`remove_gate`) re-simulate only the affected cone and report the exact new
+total entropy — the intended oracle for synthesis loops. Requires at most 24
+primary inputs. The session is independent of the object; use
+`session.overview()` to export.
+
+```python
+inc = tb.incremental()
+inc.add_gate(500, [1, 2], [("&", [0, 1])])   # {"energy": ..., "recomputed": 1, ...}
+inc.replace_gate(500, [1, 3], [("|", [0, 1])])
+inc.energies(); inc.total_entropy(); inc.check()
+circuit = inc.overview()
+```
 
 ## `visualize_dag(output_path, orientation="horizontal", level_window=None)`
 

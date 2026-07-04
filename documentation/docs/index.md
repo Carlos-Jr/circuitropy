@@ -14,7 +14,14 @@ total Shannon entropy related to information loss at logic gates.
 - Render DAG images with Matplotlib and NetworkX.
 - Apply the `ENERGY_ORIENTED` and `DEPTH_ORIENTED` methods with the bundled
   parallel Rust transformer.
-- Compute Shannon entropy with the bundled Rust simulator.
+- Compute Shannon entropy with the bundled Rust simulator, served by a
+  persistent process for repeated evaluations.
+- Query the entropic energy of every gate in a single run (`gate_energies`).
+- Aggregate and plot entropy loss by topological level
+  (`entropy_by_level`, `plot_entropy_by_level`), with a columnar output for
+  cross-circuit comparisons.
+- Edit circuits with exact incremental entropy tracking (`incremental()`):
+  each gate edit re-simulates only the affected cone.
 - Run batch experiments with `run_tests.py` and save CSV reports.
 
 ## Quick example

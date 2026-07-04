@@ -53,14 +53,37 @@ pub enum Op {
     Wire,
 }
 
-#[derive(Debug)]
+impl Op {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "&" => Ok(Self::And),
+            "|" => Ok(Self::Or),
+            "^" => Ok(Self::Xor),
+            "M" => Ok(Self::Majority),
+            "-" => Ok(Self::Wire),
+            other => Err(format!("unknown op '{}'", other)),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::And => "&",
+            Self::Or => "|",
+            Self::Xor => "^",
+            Self::Majority => "M",
+            Self::Wire => "-",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct FanoutEntry {
     pub input_indices: Vec<usize>,
     pub invert: Vec<bool>,
     pub op: Op,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Gate {
     pub id: u32,
     pub fanin: Vec<(u32, u32)>,
@@ -136,19 +159,8 @@ pub fn parse_circuit(data: &str) -> Result<(Circuit, u64), String> {
 
         let mut fanout: Vec<FanoutEntry> = Vec::with_capacity(n.fanout.len());
         for (fo_idx, fo) in n.fanout.iter().enumerate() {
-            let op = match fo.op.as_str() {
-                "&" => Op::And,
-                "|" => Op::Or,
-                "^" => Op::Xor,
-                "M" => Op::Majority,
-                "-" => Op::Wire,
-                other => {
-                    return Err(format!(
-                        "Node {}: unknown op '{}' in fanout[{}]",
-                        n.id, other, fo_idx
-                    ))
-                }
-            };
+            let op = Op::parse(&fo.op)
+                .map_err(|e| format!("Node {}: {} in fanout[{}]", n.id, e, fo_idx))?;
 
             ensure!(
                 !fo.input.is_empty(),

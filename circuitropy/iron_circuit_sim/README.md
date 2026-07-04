@@ -251,6 +251,47 @@ report parsing per call. One JSON request per line, one JSON response per line
   `Circuitropy.update_entropy` / `Circuitropy.gate_energies`) uses this mode
   automatically
 
+### Incremental sessions (synthesis oracle)
+
+The server also hosts one stateful incremental session: global truth tables
+(2^n_pis bits per node output, capped at 24 PIs) plus per-gate histograms and
+energies stay cached between requests, and every edit re-simulates **only the
+edited gate and its transitive fanout**. All counts remain exact integers, so
+the state is always bit-identical to a from-scratch simulation.
+
+```text
+{"cmd":"inc_init","pis":[...],"pos":[...]?}          start empty
+{"cmd":"inc_load","circuit":{...overview...}}         start from a circuit
+{"cmd":"inc_add","id":u32,"fanin":[[src,out]...],"fanout":[{input,invert,op}...]}
+{"cmd":"inc_replace", ...same fields...}              rewires + recomputes TFO
+{"cmd":"inc_remove","id":u32}                         only if nothing reads it
+{"cmd":"inc_set_pos","pos":[...]}
+{"cmd":"inc_total"} / {"cmd":"inc_energy","id":u32} / {"cmd":"inc_energies"}
+{"cmd":"inc_check"}                                   exact check vs scratch sim
+{"cmd":"inc_overview","file_name":"..."?}             export as overview JSON
+```
+
+Edits respond with `energy` (of the edited gate), `total_entropy` and
+`recomputed` (size of the recomputed cone). Cycles, removals of gates still
+in use, and output-index breakage are rejected before any state changes.
+`suport`/`level` are not needed on input — `inc_overview` recomputes both, and
+its output parses back through the regular parser.
+
+From Rust the same engine is `circuit_sim::IncrementalCircuit`; from Python,
+`circuitropy.iron_server.IronIncremental` or `Circuitropy.incremental()`:
+
+```python
+inc = tb.incremental()                      # session preloaded with tb's circuit
+inc.add_gate(500, [1, 2], [("&", [0, 1])])  # → {"energy":..., "total_entropy":..., ...}
+inc.replace_gate(500, [1, 3], [("|", [0, 1])])
+inc.energies(); inc.total_entropy(); inc.check()
+circuit = inc.overview()                    # valid overview JSON
+```
+
+Measured on a 2000-gate / 16-PI circuit: frontier `add_gate` ≈ 0.11 ms and
+`remove_gate` ≈ 0.08 ms per edit (~108× faster than re-simulating the whole
+circuit); `replace_gate` costs proportionally to the affected cone.
+
 ### Rust library API
 
 The crate is also usable as a library, without any disk I/O:

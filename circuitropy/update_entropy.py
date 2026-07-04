@@ -339,6 +339,26 @@ def gate_energies(self, detailed: bool = False):
     return {int(node["gate"]): float(node["energy"]) for node in response["nodes"]}
 
 
+def incremental(self, threads: int | None = None):
+    """Start an incremental entropy session preloaded with this circuit.
+
+    Returns an :class:`~circuitropy.iron_server.IronIncremental` bound to a
+    dedicated ``circuit_sim serve`` process, with global truth tables and
+    per-gate energies cached. Edits (``add_gate``/``replace_gate``/
+    ``remove_gate``) re-simulate only the affected cone and report the exact
+    new total entropy — the intended oracle for synthesis loops. Requires at
+    most 24 primary inputs. The session is independent of this object:
+    later edits do not modify ``self``; use ``session.overview()`` to export.
+    """
+    from .iron_server import IronIncremental
+
+    if not self.node:
+        raise ValueError(
+            "Circuit has no nodes. Run generate_overview() before incremental()."
+        )
+    return IronIncremental.from_overview(_state_overview(self), threads=threads)
+
+
 def energy_in(self, gate_id: int, detailed: bool = False):
     """Return local entropic energy H(input_joint) - H(output_joint) for a gate.
 
