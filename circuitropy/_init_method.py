@@ -4,7 +4,7 @@ def init_circuitropy(self, verilog_path: str | None = None) -> None:
     self.pi = []
     self.po = []
     self.node = []
-    self.entropy: float | None = None
+    self.entropy = None
     self._entropy_partials = None
     self._entropy_tempdir = None
     if verilog_path:

@@ -1,7 +1,7 @@
 """Helpers for parsing a simple Verilog subset and computing gate metadata."""
 import re
 from collections.abc import Iterable, Sequence
-
+from typing import Any
 
 _PLAIN_SIGNAL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
 _ESCAPED_SIGNAL_RE = re.compile(r"\\[^\s]+\Z")
@@ -373,8 +373,8 @@ def extract_gate_from_expr(
 def build_gates(
     assigns: Sequence[tuple[str, str]],
     known_signals: Sequence[str],
-) -> list[dict[str, object]]:
-    gates: list[dict[str, object]] = []
+) -> list[dict[str, Any]]:
+    gates: list[dict[str, Any]] = []
     for dest, expr in assigns:
         gate_op, fanin = extract_gate_from_expr(expr, known_signals, output_signal=dest)
         signal_inputs: list[str] = []
@@ -396,7 +396,7 @@ def build_gates(
     return gates
 
 
-def build_drivers(gates: Iterable[dict[str, object]]) -> dict[str, list[str]]:
+def build_drivers(gates: Iterable[dict[str, Any]]) -> dict[str, list[str]]:
     drivers: dict[str, list[str]] = {}
     for gate in gates:
         output = gate["output"]  # type: ignore[index]
@@ -432,6 +432,6 @@ def compute_cone_for_gate(
 
 
 def load_verilog(verilog_path: str):
-    with open(verilog_path, "r", encoding="utf-8") as f:
+    with open(verilog_path, encoding="utf-8") as f:
         text = f.read()
     return parse_verilog(text)

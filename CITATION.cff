@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Circuitropy"
+abstract: >-
+  Python library for inspecting combinational digital circuits from Verilog
+  netlists, transforming them as editable DAGs, and estimating their
+  information loss through Shannon entropy (Landauer-related metrics).
+type: software
+authors:
+  - family-names: "Dias"
+    given-names: "Carlos S."
+    name-suffix: "Junior"
+repository-code: "https://github.com/Carlos-Jr/circuitropy"
+url: "https://github.com/Carlos-Jr/circuitropy"
+license: MIT
+keywords:
+  - verilog
+  - eda
+  - netlist
+  - logic-synthesis
+  - landauer
+  - shannon-entropy
+version: 0.1.0

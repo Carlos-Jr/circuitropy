@@ -1,4 +1,0 @@
-# Runtime dependencies for full Circuitropy experience.
-# Core library works with Python stdlib only; DAG rendering needs matplotlib and networkx.
-matplotlib>=3.8
-networkx>=3.2

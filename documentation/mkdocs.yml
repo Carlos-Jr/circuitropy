@@ -38,10 +38,13 @@ nav:
   - Getting Started: getting-started.md
   - Guides:
       - Internal Representation: guides/overview.md
+      - JSON Schema: guides/schema.md
       - DAG Visualization: guides/visualization.md
       - Apply Optimizations: guides/optimization.md
+      - Passes & Pipelines: guides/passes.md
+      - ABC Integration: guides/abc.md
       - Shannon Entropy: guides/entropy.md
   - Tools:
-      - run_tests.py: cli/run-tests.md
+      - Command-Line Interface: cli/cli.md
   - Reference:
       - Public API: api/circuitropy.md

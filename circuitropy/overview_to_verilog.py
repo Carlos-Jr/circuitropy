@@ -1,5 +1,6 @@
 import re
 from itertools import combinations
+from typing import Any
 
 from .generate_overview import _state_overview
 
@@ -52,11 +53,11 @@ def _majority_expr(terms: list[str]) -> str:
     return _join_terms(product_terms, "|")
 
 
-def _parse_nodes(nodes_raw: object) -> dict[int, dict[str, object]]:
+def _parse_nodes(nodes_raw: object) -> dict[int, dict[str, Any]]:
     if not isinstance(nodes_raw, list):
         raise ValueError("Overview field 'nodes' must be a list")
 
-    parsed: dict[int, dict[str, object]] = {}
+    parsed: dict[int, dict[str, Any]] = {}
     for node in nodes_raw:
         if not isinstance(node, dict):
             raise ValueError("Each node must be an object")
@@ -88,7 +89,7 @@ def _parse_nodes(nodes_raw: object) -> dict[int, dict[str, object]]:
         if not isinstance(fanout_raw, list) or not fanout_raw:
             raise ValueError(f"Node {node_id} field 'fanout' must be a non-empty list")
 
-        fanout: list[dict[str, object]] = []
+        fanout: list[dict[str, Any]] = []
         for fanout_idx, fanout_entry in enumerate(fanout_raw):
             if not isinstance(fanout_entry, dict):
                 raise ValueError(
@@ -166,7 +167,7 @@ def _parse_nodes(nodes_raw: object) -> dict[int, dict[str, object]]:
 def _fanout_expr(
     node_id: int,
     fanout_idx: int,
-    node: dict[str, object],
+    node: dict[str, Any],
     signal_name_by_ref: dict[tuple[int, int], str],
 ) -> str:
     fanin = node["fanin"]  # type: ignore[index]
@@ -176,7 +177,7 @@ def _fanout_expr(
     op = fanout["op"]  # type: ignore[index]
 
     terms = []
-    for input_idx, invert_flag in zip(input_indices, invert_flags):
+    for input_idx, invert_flag in zip(input_indices, invert_flags, strict=False):
         source_ref = fanin[input_idx]
         signal_name = signal_name_by_ref[source_ref]
         terms.append(_literal_expr(signal_name, invert_flag))

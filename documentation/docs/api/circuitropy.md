@@ -213,13 +213,38 @@ Parameters:
 | `orientation` | `"horizontal"` or `"vertical"`. |
 | `level_window` | Optional `[start, end]` list to limit displayed levels. |
 
-## `write_json(output_path)`
+## `write_json(output_path)` / `to_json(output_path=None, *, network_type=..., metadata=None)`
 
-Exports the current state to JSON.
+Export the current state as a versioned JSON document
+(`schema: circuitropy.circuit`, `schema_version: 2`). `to_json` also returns
+the document and accepts optional `metadata`.
 
 ```python
 tb.write_json("circuit.json")
+doc = tb.to_json("circuit.json", metadata={"source": "epfl"})
 ```
+
+## `Circuitropy.from_json(source)` (classmethod)
+
+Builds an object from a JSON file path or an in-memory dict. Accepts current
+and legacy documents (legacy input is upgraded transparently) and validates
+before populating the state.
+
+```python
+tb = Circuitropy.from_json("circuit.json")
+```
+
+## `validate_schema(raise_on_error=True)`
+
+Validates the current state against the schema (unique IDs, reference
+resolution, fanout indexes, levels, support). Raises
+`circuitropy.SchemaError` on problems, or returns the list of errors with
+`raise_on_error=False`. See [JSON Schema](../guides/schema.md).
+
+## `Circuitropy.upgrade_schema(document)` (staticmethod)
+
+Upgrades a circuit document of any known schema version to the current one
+and returns the upgraded dict.
 
 ## `write_verilog(output_path, module_name=None)`
 
@@ -231,3 +256,18 @@ tb.write_verilog("rebuilt.v", module_name="rebuilt")
 
 When `module_name` is not provided, the library derives the name from
 `file_name` or uses a default name.
+
+## Module-level API
+
+Beyond the `Circuitropy` class, the package exports:
+
+| Name | Description |
+|---|---|
+| `run_abc(circuit, script)` | Run an ABC script, return the optimized circuit. See [ABC Integration](../guides/abc.md). |
+| `abc_trajectory(circuit, script, ...)` | Per-step nodes/depth/entropy trajectory of an ABC script. |
+| `abc_available()` | Whether an ABC binary was found. |
+| `Pipeline`, `OptimizationContext`, `OptimizationPass`, `OptimizationResult`, `PipelineReport` | Pass/pipeline framework. See [Passes & Pipelines](../guides/passes.md). |
+| `register_pass(name, factory)` / `get_pass(name, **options)` | Extend or query the pass registry. |
+| `SCHEMA_NAME`, `SCHEMA_VERSION`, `SchemaError` | JSON schema constants and validation error. |
+| `DEPTH_ORIENTED`, `ENERGY_ORIENTED` | Method constants for `apply()`. |
+| `__version__` | Package version (single source, read by the build backend). |

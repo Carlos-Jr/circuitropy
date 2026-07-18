@@ -130,7 +130,7 @@ def _evaluate(tb: Circuitropy, pi_values: dict[int, int]) -> tuple[int, ...]:
         for output_index, fanout in enumerate(node["fanout"]):
             terms = [
                 fanin_values[input_index] ^ invert
-                for input_index, invert in zip(fanout["input"], fanout["invert"])
+                for input_index, invert in zip(fanout["input"], fanout["invert"], strict=False)
             ]
             op = fanout["op"]
             if op == "&":

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "circuitropy"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Library for parsing combinational Verilog netlists and generating Circuitropy overviews"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,7 +12,7 @@ license = { file = "LICENSE" }
 authors = [
   { name = "Carlos D.S. Junior (https://github.com/Carlos-Jr)" }
 ]
-keywords = ["verilog", "eda", "netlist", "logic", "landauer"]
+keywords = ["verilog", "eda", "netlist", "logic", "landauer", "entropy"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
@@ -22,24 +22,99 @@ classifiers = [
   "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+  "Typing :: Typed",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Carlos-Jr/circuitropy"
+Documentation = "https://github.com/Carlos-Jr/circuitropy/tree/main/documentation/docs"
+Repository = "https://github.com/Carlos-Jr/circuitropy"
+Issues = "https://github.com/Carlos-Jr/circuitropy/issues"
+Changelog = "https://github.com/Carlos-Jr/circuitropy/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 viz = [
   "matplotlib>=3.8",
   "networkx>=3.2",
 ]
+test = [
+  "pytest>=8.3",
+  "pytest-cov",
+  "hypothesis",
+]
+docs = [
+  "mkdocs-material>=9.5",
+]
 dev = [
+  "circuitropy[viz,test,docs]",
+  "ruff>=0.8.0",
+  "mypy>=1.11",
   "build>=1.2.2",
   "twine>=5.1.1",
-  "pytest>=8.3.0",
-  "ruff>=0.8.0",
 ]
+
+[project.scripts]
+circuitropy = "circuitropy.cli:main"
 
 [tool.setuptools]
 include-package-data = true
 
+[tool.setuptools.dynamic]
+version = { attr = "circuitropy.__version__" }
+
 [tool.setuptools.packages.find]
 include = ["circuitropy*"]
 exclude = ["test_files*"]
+
+[tool.setuptools.package-data]
+circuitropy = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = ["documentation/site"]
+
+[tool.ruff.lint]
+select = [
+  "E",    # pycodestyle errors
+  "W",    # pycodestyle warnings
+  "F",    # pyflakes
+  "I",    # isort
+  "UP",   # pyupgrade
+  "B",    # flake8-bugbear
+  "C4",   # flake8-comprehensions
+  "SIM",  # flake8-simplify
+  "RUF",  # ruff-specific
+]
+ignore = [
+  "E501",   # line length handled by formatter where it matters
+  "SIM108", # ternary rewrites are not always clearer
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+
+[tool.mypy]
+python_version = "3.10"
+packages = ["circuitropy"]
+warn_redundant_casts = true
+no_implicit_optional = true
+check_untyped_defs = true
+disallow_incomplete_defs = false
+exclude = ["documentation/", "test_files/"]
+
+[[tool.mypy.overrides]]
+module = ["yaml", "networkx", "networkx.*", "matplotlib", "matplotlib.*"]
+ignore_missing_imports = true
+
+# Legacy visualization/reporting modules predate the typing effort; keep them
+# from blocking CI until they are annotated.
+[[tool.mypy.overrides]]
+module = ["circuitropy.visualize_dag", "circuitropy.entropy_by_level"]
+check_untyped_defs = false
+ignore_errors = true

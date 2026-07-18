@@ -1,5 +1,5 @@
-import json
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -113,7 +113,7 @@ def _run_chunks_in_dir(
 
     # Each simulator process parallelizes internally with rayon, so concurrent
     # processes must share the core budget or they oversubscribe the machine
-    # (parallel_chunks × all cores).
+    # (parallel_chunks x all cores).
     cores = os.cpu_count() or 1
     concurrent = min(parallel_chunks, len(plan))
     child_env = dict(os.environ)
@@ -159,7 +159,7 @@ def _run_chunks_in_dir(
 
     merge_txt = str(partials_dir / "merged.txt")
     result = subprocess.run(
-        [str(_BINARY), "merge"] + bin_files + ["-o", merge_txt],
+        [str(_BINARY), "merge", *bin_files, "-o", merge_txt],
         capture_output=True,
         text=True,
         check=True,
@@ -394,7 +394,7 @@ def energy_in(self, gate_id: int, detailed: bool = False):
 
     try:
         result = subprocess.run(
-            [str(_BINARY), "energy", str(gate_id_int)] + partials + ["--json"],
+            [str(_BINARY), "energy", str(gate_id_int), *partials, "--json"],
             capture_output=True,
             text=True,
             check=True,

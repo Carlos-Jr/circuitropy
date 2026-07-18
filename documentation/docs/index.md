@@ -22,7 +22,14 @@ total Shannon entropy related to information loss at logic gates.
   cross-circuit comparisons.
 - Edit circuits with exact incremental entropy tracking (`incremental()`):
   each gate edit re-simulates only the affected cone.
-- Run batch experiments with `run_tests.py` and save CSV reports.
+- Load and save versioned JSON circuit documents with validation
+  (`from_json`, `to_json`, `validate_schema`).
+- Chain optimizations with an extensible pass registry and reproducible
+  pipeline configuration files (`circuitropy.passes`).
+- Drive Berkeley ABC and measure the entropy impact of each synthesis step
+  (`run_abc`, `abc_trajectory`).
+- Use the installed `circuitropy` CLI: `analyze`, `compare`, `optimize`,
+  `batch` (CSV reports), `visualize` and `doctor`.
 
 ## Quick example
 
@@ -45,9 +52,13 @@ print(optimized_energy)
 
 - [Getting Started](getting-started.md): installation and first use.
 - [Internal Representation](guides/overview.md): `pi`, `po`, and `node` fields.
+- [JSON Schema](guides/schema.md): versioned circuit documents and validation.
 - [DAG Visualization](guides/visualization.md): image generation and visual
   conventions.
 - [Apply Optimizations](guides/optimization.md): applying optimization methods.
+- [Passes & Pipelines](guides/passes.md): the extensible pass registry.
+- [ABC Integration](guides/abc.md): synthesis trajectories with Berkeley ABC.
 - [Shannon Entropy](guides/entropy.md): computation modes and the Rust simulator.
-- [run_tests.py](cli/run-tests.md): batch execution and CSV reports.
+- [Command-Line Interface](cli/cli.md): `analyze`, `compare`, `optimize`,
+  `batch`, `visualize`, `doctor`.
 - [Public API](api/circuitropy.md): summary of the main methods.

@@ -53,8 +53,8 @@ def _build_three_level_tb() -> Circuitropy:
 
 
 # Exact per-gate losses over uniform inputs:
-#   AND(0,1):        2 − H([3,1])      ≈ 1.1887
-#   XOR(and, PI2):   H([3,3,1,1]) − 1  ≈ 0.8113
+#   AND(0,1):        2 - H([3,1])      ≈ 1.1887
+#   XOR(and, PI2):   H([3,3,1,1]) - 1  ≈ 0.8113
 #   wire:            0
 _E_AND = 2.0 - _entropy([3, 1])
 _E_XOR = _entropy([3, 3, 1, 1]) - 1.0

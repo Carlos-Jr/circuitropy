@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Installed CLI `circuitropy` with subcommands `analyze`, `compare`, `optimize`,
+  `batch`, `visualize` and `doctor` (`circuitropy doctor` diagnoses Python,
+  Rust backends, optional tools and runs a minimal end-to-end circuit).
+- Versioned JSON circuit documents (`schema: circuitropy.circuit`,
+  `schema_version: 2`) with `Circuitropy.from_json()`, `to_json()`,
+  `validate_schema()` and `upgrade_schema()`. Legacy (bare overview) files are
+  upgraded transparently. Validation mirrors the Rust simulator checks
+  (unique IDs, reference resolution, fanout indexes, levels, support).
+- Extensible optimization-pass registry (`circuitropy.passes`):
+  `OptimizationPass` protocol, `Pipeline`, `register_pass`/`get_pass`, and
+  reproducible pipeline configuration files (JSON/YAML).
+- ABC integration (`circuitropy.run_abc`, `circuitropy.abc_trajectory`,
+  `circuitropy optimize --backend abc --script "..."`) with per-step
+  nodes/depth/entropy trajectory tables.
+- Typing support: `py.typed` marker, `TypedDict` views of the overview
+  structures (`circuitropy.types`), mypy configuration and stricter Ruff rules.
+- Project governance files: `CITATION.cff`, `SECURITY.md`, `CONTRIBUTING.md`,
+  issue templates and GitHub Actions workflows for CI and PyPI releases.
+
+### Changed
+- Dependencies are now declared only in `pyproject.toml` via extras
+  (`viz`, `test`, `docs`, `dev`); `requirements*.txt` files were removed and
+  `fast_start.sh` installs the package with `pip install -e ".[extras]"`.
+- The package version has a single source (`circuitropy.__version__`), read by
+  the build backend via `[tool.setuptools.dynamic]`.
+- `Circuitropy.write_json()` now writes versioned schema documents (the flat
+  envelope keeps the bundled Rust binaries compatible with the same files).
+
+### Removed
+- Root scripts `run_tests.py` (replaced by `circuitropy batch`) and
+  `generate_overviews.py` (replaced by `circuitropy analyze <file> -o <file>.json`).
+- Generated artifacts (PNG/CSV outputs) are no longer tracked in the repository.
+
+## [0.1.0]
+
+### Added
+- Initial release: Verilog netlist parsing to overview DAGs, EO/DO
+  optimizations (Python and Rust `eo_do_rs` backends), Shannon-entropy
+  estimation with the bundled `iron_circuit_sim` Rust simulator, DAG and
+  entropy-by-level visualization, JSON/Verilog export.

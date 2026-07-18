@@ -7,6 +7,7 @@ evaluations (e.g. synthesis loops); results are identical to the subprocess
 path.
 """
 
+import contextlib
 import json
 import os
 import subprocess
@@ -91,15 +92,14 @@ class IronSimServer:
         self.close()
 
     def __del__(self):
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
     # -- requests ------------------------------------------------------
 
     def _request_locked(self, payload):
         proc = self._proc
+        assert proc is not None and proc.stdin is not None and proc.stdout is not None
         try:
             proc.stdin.write(json.dumps(payload) + "\n")
             proc.stdin.flush()

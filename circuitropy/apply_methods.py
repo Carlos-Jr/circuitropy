@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import warnings
+from collections.abc import Callable
 from copy import deepcopy
-from typing import Callable
+from typing import Any
 
 from .entropy_state import clear_saved_entropy
 from .generate_overview import _state_overview
@@ -17,10 +18,12 @@ from .optimization_methods import (
 )
 from .optimization_methods.eo_do_rs_bridge import (
     RustBinaryUnavailable,
+)
+from .optimization_methods.eo_do_rs_bridge import (
     run_transform as _run_rust_transform,
 )
 
-Overview = dict[str, object]
+Overview = dict[str, Any]
 Transformation = Callable[[Overview], Overview]
 
 _ENV_BACKEND = "CIRCUITROPY_EODO_BACKEND"

@@ -288,10 +288,12 @@ def _long_range_rad(
     max_level = max(src_level, dst_level)
 
     if orientation == "horizontal":
-        get_trans = lambda nid: pos_by_id[nid][1]
+        def get_trans(nid):
+            return pos_by_id[nid][1]
         trans_mid = (y0 + y1) / 2.0
     else:
-        get_trans = lambda nid: pos_by_id[nid][0]
+        def get_trans(nid):
+            return pos_by_id[nid][0]
         trans_mid = (x0 + x1) / 2.0
 
     intermediate_trans = [
@@ -315,7 +317,7 @@ def _long_range_rad(
     if dist < 1e-6:
         return 0.0
 
-    # Deflection needed to clear above (+) vs below (−) the intermediate cluster.
+    # Deflection needed to clear above (+) vs below (-) the intermediate cluster.
     deflect_pos = (trans_max + clearance) - trans_mid
     deflect_neg = (trans_min - clearance) - trans_mid
 
@@ -350,7 +352,7 @@ def _spread_edge_values(
         if len(group_edges) <= 1:
             continue
         ordered = sorted(group_edges, key=sort_key_func)
-        for edge, offset in zip(ordered, _centered_offsets(len(ordered), step, max_abs)):
+        for edge, offset in zip(ordered, _centered_offsets(len(ordered), step, max_abs), strict=False):
             values[edge] += offset
     return dict(values)
 
@@ -649,7 +651,7 @@ def visualize_dag(
                 raise ValueError(
                     f"Node {node_id} fanout[{fanout_idx}] fields 'input' and 'invert' must have the same length"
                 )
-            for local_idx, inv in zip(input_raw, invert_raw):
+            for local_idx, inv in zip(input_raw, invert_raw, strict=False):
                 invert_by_fanin[local_idx].add(bool(inv))
             fanout_ops.append(op)
 

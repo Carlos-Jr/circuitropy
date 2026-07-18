@@ -10,6 +10,14 @@ It helps compare original and optimized circuit structures by parsing Verilog, e
 
 The main advantages are a compact Python API, direct access to the internal `pi`, `po`, and `node` representation, reproducible optimization flows, visual inspection support, and batch CSV reporting for experiments across many netlists.
 
+Highlights:
+
+- **Installed CLI** — `circuitropy analyze | compare | optimize | batch | visualize | doctor`.
+- **Versioned JSON circuits** — `from_json`/`to_json` with schema validation and automatic upgrade of legacy files.
+- **Extensible pass pipeline** — chain EO/DO, ABC scripts and your own passes with per-step metrics.
+- **ABC integration** — `run_abc()` and energy trajectories after each synthesis step.
+- **Typed API** — ships `py.typed`; checked with mypy and Ruff.
+
 ## Quick start
 
 The repository ships a setup script that installs the Python dependencies and
@@ -24,8 +32,8 @@ Flags (combinable):
 
 | Flag | Effect |
 |---|---|
-| `--dev` | Install `requirements-dev.txt` (adds `pytest`, `ruff`, `build`, `twine`). |
-| `--docs` | Install `documentation/requirements-docs.txt` (MkDocs Material). |
+| `--dev` | Also install the `dev` extra (`pytest`, `ruff`, `mypy`, `build`, `twine`, ...). |
+| `--docs` | Also install the `docs` extra (MkDocs Material). |
 | `--no-native` | Drop `RUSTFLAGS="-C target-cpu=native"` for portable binaries. |
 | `--help` | Print usage. |
 
@@ -40,17 +48,34 @@ each step by hand, follow the section below.
 
 ## Installation
 
-Install the Python dependencies from the repository root:
+Dependencies are declared only in `pyproject.toml`, as extras. From the
+repository root:
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -e ".[viz]"     # runtime + DAG rendering
+python -m pip install -e ".[dev]"     # development (viz + test + docs + tooling)
 ```
 
-For development dependencies:
+| Extra | Contents |
+|---|---|
+| `viz` | `matplotlib`, `networkx` |
+| `test` | `pytest`, `pytest-cov`, `hypothesis` |
+| `docs` | `mkdocs-material` |
+| `dev` | `viz` + `test` + `docs` + `ruff`, `mypy`, `build`, `twine` |
+
+Installing the package provides the `circuitropy` command:
 
 ```bash
-python -m pip install -r requirements-dev.txt
+circuitropy doctor                                    # diagnose the environment
+circuitropy analyze circuit.v                         # size/depth/entropy
+circuitropy compare original.v optimized.v            # side-by-side metrics
+circuitropy optimize circuit.v --method eo -o out.json
+circuitropy optimize circuit.aig --backend abc --script "balance; rewrite"
+circuitropy batch benchmarks/ -o results.csv          # replaces run_tests.py
+circuitropy visualize circuit.v --metric energy
 ```
+
+See the [CLI documentation](documentation/docs/cli/cli.md) for details.
 
 The entropy simulator is a Rust binary bundled under `circuitropy/iron_circuit_sim/`. Build it once before calling `update_entropy()`:
 
@@ -101,6 +126,15 @@ Start with:
 To serve the documentation locally:
 
 ```bash
-python -m pip install -r documentation/requirements-docs.txt
+python -m pip install -e ".[docs]"
 mkdocs serve -f documentation/mkdocs.yml
 ```
+
+## Contributing, citing and security
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development setup, quality checks and
+  the release process.
+- [CHANGELOG.md](CHANGELOG.md) — notable changes per release.
+- [CITATION.cff](CITATION.cff) — citation metadata (GitHub renders a
+  "Cite this repository" box from it).
+- [SECURITY.md](SECURITY.md) — how to report vulnerabilities.

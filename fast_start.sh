@@ -57,20 +57,17 @@ require_cmd cargo
 log "Using Python: $($PY_BIN --version 2>&1)"
 log "Using cargo:  $(cargo --version)"
 
+EXTRAS="viz"
 if [[ $INSTALL_DEV -eq 1 ]]; then
-    log "Installing Python development dependencies"
-    "$PY_BIN" -m pip install --upgrade pip
-    "$PY_BIN" -m pip install -r requirements-dev.txt
-else
-    log "Installing Python runtime dependencies"
-    "$PY_BIN" -m pip install --upgrade pip
-    "$PY_BIN" -m pip install -r requirements.txt
+    EXTRAS="$EXTRAS,dev"
+fi
+if [[ $INSTALL_DOCS -eq 1 ]]; then
+    EXTRAS="$EXTRAS,docs"
 fi
 
-if [[ $INSTALL_DOCS -eq 1 ]]; then
-    log "Installing documentation dependencies"
-    "$PY_BIN" -m pip install -r documentation/requirements-docs.txt
-fi
+log "Installing circuitropy in editable mode with extras: [$EXTRAS]"
+"$PY_BIN" -m pip install --upgrade pip
+"$PY_BIN" -m pip install -e ".[$EXTRAS]"
 
 if [[ $USE_NATIVE -eq 1 ]]; then
     export RUSTFLAGS="${RUSTFLAGS:-}${RUSTFLAGS:+ }-C target-cpu=native"

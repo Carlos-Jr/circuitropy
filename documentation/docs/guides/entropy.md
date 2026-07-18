@@ -187,6 +187,6 @@ entropy = tb.update_entropy(chunks=None)
 
 ## Measure entropy time
 
-For batch measurements, use `run_tests.py`. It stores `entropy_time_s`, which
+For batch measurements, use `circuitropy batch`. It stores `entropy_time_s`, which
 measures only the time spent inside `update_entropy()` for each circuit/method
 pair.

@@ -234,7 +234,7 @@ def plot_entropy_by_level(
 
     if annotate_gates:
         value_span = max(values) if values else 0.0
-        for level, value in zip(levels, values):
+        for level, value in zip(levels, values, strict=False):
             ax.text(
                 level,
                 value + value_span * 0.02,

@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import heapq
 from collections import defaultdict, deque
+from collections.abc import Callable
 from copy import deepcopy
-from typing import Callable
+from typing import Any
 
 DEPTH_ORIENTED = "depth_oriented"
 ENERGY_ORIENTED = "energy_oriented"
 
 _SUPPORTED_OPS = {"&", "|", "^", "M", "-"}
 
-Overview = dict[str, object]
-Node = dict[str, object]
+Overview = dict[str, Any]
+Node = dict[str, Any]
 NodeLookup = dict[int, Node]
 SourceRef = tuple[int, int]
 SelectionPolicy = Callable[[list[int]], list[int]]
@@ -52,12 +53,12 @@ def _fanin_list(node: Node) -> list[list[int]]:
     return parsed
 
 
-def _fanout_list(node: Node) -> list[dict[str, object]]:
+def _fanout_list(node: Node) -> list[dict[str, Any]]:
     fanout = node.get("fanout")
     if not isinstance(fanout, list) or not fanout:
         raise ValueError(f"Node {node.get('id')} field 'fanout' must be a non-empty list")
 
-    parsed: list[dict[str, object]] = []
+    parsed: list[dict[str, Any]] = []
     for fanout_idx, item in enumerate(fanout):
         if not isinstance(item, dict):
             raise ValueError(

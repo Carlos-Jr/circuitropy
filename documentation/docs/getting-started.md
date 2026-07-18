@@ -6,19 +6,41 @@
 - Rust/Cargo to build the entropy simulator and the EO/DO transformer.
 - `matplotlib` and `networkx` for DAG visualization.
 
-## Install library dependencies
+## Install the package
 
-From the repository root:
+`pyproject.toml` is the single source of dependencies. From the repository
+root:
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -e ".[viz]"
 ```
+
+Available extras:
+
+| Extra | Contents |
+|---|---|
+| `viz` | `matplotlib`, `networkx` (DAG rendering and entropy plots) |
+| `test` | `pytest`, `pytest-cov`, `hypothesis` |
+| `docs` | `mkdocs-material` |
+| `dev` | `viz` + `test` + `docs` + `ruff`, `mypy`, `build`, `twine` |
 
 For development:
 
 ```bash
-python -m pip install -r requirements-dev.txt
+python -m pip install -e ".[dev]"
 ```
+
+Or run the one-shot setup script (installs extras and builds both Rust
+binaries):
+
+```bash
+./fast_start.sh --dev
+```
+
+Installing the package also installs the `circuitropy` command-line tool. Run
+`circuitropy doctor` at any time to diagnose your environment (Python, Rust
+backends, optional tools such as ABC, plus a minimal end-to-end circuit run).
+See [Command-Line Interface](cli/cli.md).
 
 ## Build package artifacts
 
@@ -107,9 +129,14 @@ optimized = tb.copy().apply(ENERGY_ORIENTED)
 ## Export JSON and Verilog
 
 ```python
-tb.write_json("half_adder.json")
+tb.to_json("half_adder.json")
 tb.write_verilog("half_adder_rebuilt.v", module_name="half_adder_rebuilt")
 ```
+
+JSON files are versioned documents (`schema_version: 2`) and can be loaded
+back with `Circuitropy.from_json("half_adder.json")`. Legacy files without the
+schema envelope are upgraded automatically. See
+[JSON Schema](guides/schema.md).
 
 ## Render an image
 

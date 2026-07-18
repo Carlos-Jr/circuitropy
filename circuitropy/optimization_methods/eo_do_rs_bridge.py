@@ -13,8 +13,9 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
-Overview = dict[str, object]
+Overview = dict[str, Any]
 
 DEPTH_ORIENTED = "depth_oriented"
 ENERGY_ORIENTED = "energy_oriented"

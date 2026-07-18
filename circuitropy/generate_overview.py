@@ -135,6 +135,10 @@ def _state_overview(self):
 
 
 def write_json(self, output_path: str) -> None:
-    overview = _state_overview(self)
+    """Write the circuit as a versioned JSON document (see circuitropy.schema)."""
+
+    from .schema import make_document
+
+    document = make_document(_state_overview(self))
     with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(overview, f, ensure_ascii=False, indent=2)
+        json.dump(document, f, ensure_ascii=False, indent=2)
