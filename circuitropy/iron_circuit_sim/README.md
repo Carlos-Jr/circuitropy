@@ -1,27 +1,134 @@
 # Iron Circuit Sim
 
-Exact combinational circuit simulator in Rust. The program processes all nodes in the circuit, collects joint input and joint output state counts for every node, and computes the informational entropy per node and for the entire circuit.
+Iron Circuit Sim is an **exact** combinational circuit simulator written in
+Rust. It enumerates input vectors of a circuit, collects the joint input and
+joint output state counts of every node, and computes the informational
+(Shannon) entropy lost at each node and in the whole circuit. It is the engine
+behind `Circuitropy.update_entropy()`, but it is also a standalone CLI, a JSONL
+server, and a Rust library.
 
-## What the program computes
+This document is a complete article on how the simulator works: the metric it
+computes, a small circuit worked out by hand, the input format, each simulation
+mode with usage examples, and the bit-parallel kernel that makes it fast.
 
-Each node can have multiple outputs (fanout). For each node, the simulator stores:
+## 1. What the simulator computes
 
-- `input_joint`: counts for every joint pattern of the node fanins
-- `output_joint`: counts for every joint pattern of the node fanout outputs
+Landauer's principle ties the erasure of information to a minimum energy
+dissipation. A logic gate erases information whenever its output distribution
+carries less entropy than its input distribution. For every node the simulator
+therefore stores two exact histograms, counted over the simulated input
+vectors:
 
-The metric reported per node is:
+- `input_joint` — how many times each **joint pattern of the node's fanins**
+  occurred;
+- `output_joint` — how many times each **joint pattern of the node's outputs**
+  occurred.
+
+The metric reported per node is the entropy difference
 
 ```text
-H(X) - H(Y)
+energy(node) = H(X) - H(Y)
 ```
 
-where `H(X)` is the Shannon entropy of the joint input distribution and `H(Y)` is the entropy of the joint output distribution.
+where `H(X)` is the Shannon entropy of the joint input distribution and `H(Y)`
+the entropy of the joint output distribution, both in bits
+(`H = -Σ p·log2(p)` over the histogram frequencies). Because every output is a
+deterministic function of the inputs, `H(Y) ≤ H(X)` always holds, so the
+difference is the information destroyed by the node. The **total circuit
+entropy** is the sum over all nodes.
 
-The total circuit entropy is the sum over all nodes.
+All counts are exact integers — no sampling, no floating-point accumulation —
+so results are deterministic and identical across modes, block sizes and
+thread counts.
 
-## Input JSON format
+## 2. A worked example: half adder
 
-The circuit is read from a JSON file with the following structure:
+Take the small netlist shipped with circuitropy
+(`tests/fixtures/half_adder.v`), with inputs `a = pi0`, `b = pi1`:
+
+```verilog
+assign n1  = pi0 & pi1;    // carry
+assign n2  = pi0 & ~n1;
+assign n3  = pi1 & ~n1;
+assign po0 = ~n2 & ~n3;    // complement of the sum bit
+assign po1 = ~n3 & pi1;    // equals the carry
+```
+
+Parsed into the overview JSON (section 3), each `assign` becomes a node with
+one fanout output; for example `n2` becomes node 3:
+
+```json
+{"id": 3, "fanin": [[0, 0], [2, 0]],
+ "fanout": [{"input": [0, 1], "invert": [0, 1], "op": "&"}],
+ "level": 2, "suport": [0, 1]}
+```
+
+read as: fanins are PI 0 (`pi0`) and output 0 of node 2 (`n1`); the single
+output ANDs fanin 0 with the **inversion** of fanin 1 — exactly `pi0 & ~n1`.
+
+With 2 PIs the simulator enumerates all `2^2 = 4` input vectors. The signal
+values per vector:
+
+| vector | a | b | n1 | n2 | n3 | po0 | po1 |
+|---|---|---|---|---|---|---|---|
+| 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| 1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 |
+| 2 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| 3 | 1 | 1 | 1 | 0 | 0 | 1 | 1 |
+
+Now count joint patterns per node. For node 2 (`n1 = a & b`), the fanin pair
+`(a, b)` takes each of the four patterns once, and the output is `1` once and
+`0` three times:
+
+```text
+input_joint  = [1, 1, 1, 1]      H(X) = -4·(1/4)·log2(1/4)            = 2.0
+output_joint = [3, 1]            H(Y) = -(3/4)·log2(3/4) - (1/4)·log2(1/4) = 0.8113
+energy(n1)   = 2.0 - 0.8113 = 1.1887 bits
+```
+
+For node 3 (`n2 = a & ~n1`), the fanin pair `(a, n1)` only ever takes three
+patterns — `(0,0)` twice, `(1,0)` once, `(1,1)` once — because `n1 = 1` forces
+`a = 1`:
+
+```text
+input_joint  = [2, 0, 1, 1]      H(X) = -(1/2)·log2(1/2) - 2·(1/4)·log2(1/4) = 1.5
+output_joint = [3, 1]            H(Y) = 0.8113
+energy(n2)   = 1.5 - 0.8113 = 0.6887 bits
+```
+
+(Pattern indexing is big-endian: `fanin[0]` is the most significant bit, so
+`input_joint[2]` is the count of pattern `(1,0)`.)
+
+Repeating this for every node:
+
+| node | computes | `input_joint` | H(X) | `output_joint` | H(Y) | energy |
+|---|---|---|---|---|---|---|
+| 2 | `n1 = a & b` | `[1,1,1,1]` | 2.0 | `[3,1]` | 0.8113 | 1.1887 |
+| 3 | `n2 = a & ~n1` | `[2,0,1,1]` | 1.5 | `[3,1]` | 0.8113 | 0.6887 |
+| 4 | `n3 = b & ~n1` | `[2,0,1,1]` | 1.5 | `[3,1]` | 0.8113 | 0.6887 |
+| 5 | `po0 = ~n2 & ~n3` | `[2,1,1,0]` | 1.5 | `[2,2]` | 1.0 | 0.5 |
+| 6 | `po1 = ~n3 & b` | `[2,1,0,1]` | 1.5 | `[3,1]` | 0.8113 | 0.6887 |
+
+```text
+total_circuit_entropy = 1.1887 + 0.6887 + 0.6887 + 0.5 + 0.6887 = 3.754888 bits
+```
+
+You can reproduce this end-to-end:
+
+```bash
+# via the circuitropy CLI (parses the Verilog, runs this simulator)
+circuitropy analyze tests/fixtures/half_adder.v
+#   entropy: 3.754888 bits
+
+# or directly, from an overview JSON exported with Circuitropy.to_json()
+cargo run --release -- half_adder.json -o counts.txt
+```
+
+## 3. Input JSON format
+
+The circuit is read from an *overview* JSON (the same document
+`Circuitropy.to_json()` writes — the versioned schema envelope is accepted,
+since unknown fields are ignored):
 
 ```json
 {
@@ -31,11 +138,7 @@ The circuit is read from a JSON file with the following structure:
   "nodes": [
     {
       "id": 4,
-      "fanin": [
-        [1, 0],
-        [2, 0],
-        [3, 0]
-      ],
+      "fanin": [[1, 0], [2, 0], [3, 0]],
       "fanout": [
         {"input": [0, 1, 2], "invert": [0, 0, 0], "op": "M"},
         {"input": [0, 1], "invert": [0, 0], "op": "&"},
@@ -49,185 +152,241 @@ The circuit is read from a JSON file with the following structure:
 }
 ```
 
-### JSON fields
+- `pis` / `pos`: primary input / output IDs; `nodes`: the gates.
+- `fanin`: input references `[node_id, output_index]` — `output_index` selects
+  which output of the source node is consumed (always `0` for PIs).
+- `fanout`: the node's outputs. Nodes are **multi-output**: each entry is an
+  independent function of a subset of the fanins, described by `input`
+  (0-indexed positions into `fanin`), `invert` (per-input negation flags) and
+  `op`:
+  - `"&"` AND · `"|"` OR · `"^"` XOR · `"M"` majority (odd number of inputs)
+    · `"-"` wire (exactly 1 input, passes it through, possibly inverted).
+- `level`: topological level (1 = first level after the PIs); every fanin must
+  come from a strictly lower level.
+- `suport`: the set of PIs the node transitively depends on.
 
-- `pis`: Primary Input IDs
-- `pos`: Primary Output IDs
-- `nodes`: list of circuit nodes
-
-### Node fields
-
-- `id`: unique node identifier
-- `fanin`: list of input signal references, each in the format `[node_id, output_index]`
-  - `node_id`: ID of the source node (can be a PI or another node)
-  - `output_index`: which output of the source node is being used (position in that node's `fanout` vector). For PIs, this is always `0`
-- `fanout`: list of node outputs (see below)
-- `level`: topological level of the node (1 = first level after PIs)
-- `suport`: set of PIs the node depends on (transitively)
-
-### Output fields (`fanout`)
-
-Each element in `fanout` describes an independent output of the node:
-
-- `input`: vector of indices (0-indexed) referencing positions in the same node's `fanin` vector. Defines which inputs participate in this output
-- `invert`: vector of the same size as `input`, with `0` or `1`, indicating whether each corresponding input is negated before applying the operator
-- `op`: logical operator applied to the selected inputs:
-  - `"&"` — AND of all inputs
-  - `"|"` — OR of all inputs
-  - `"^"` — XOR of all inputs
-  - `"M"` — MAJORITY: returns `1` if the majority of inputs are `1`. Requires an odd number of inputs
-  - `"-"` — Wire: passes the single input value through directly. Requires exactly 1 input
-
-### Detailed example
-
-In the example above, node 4 receives 3 inputs (`fanin` references PIs 1, 2, 3) and produces 4 outputs:
-
-| Output | Op | Inputs | Description |
-|--------|-----|--------|-------------|
-| 0 | `M` | fanin[0], fanin[1], fanin[2] | MAJ(PI1, PI2, PI3) |
-| 1 | `&` | fanin[0], fanin[1] | PI1 AND PI2 |
-| 2 | `-` | fanin[0] | Passes PI1 through |
-| 3 | `-` | fanin[1] | Passes NOT PI2 (invert=1) |
-
-When another node references this node, it uses `[4, output_index]` in its `fanin` to indicate which of the 4 outputs it is consuming.
+In the example, node 4 has 3 fanins and 4 outputs: `MAJ(1,2,3)`, `1 AND 2`, a
+wire of input 1 and an inverted wire of input 2. Another node consuming output
+1 would reference it as `[4, 1]`.
 
 ### Parser validations
 
-- Indices in `fanout[*].input` must be valid positions within the same node's `fanin`
-- `fanout[*].invert` must have the same size as `fanout[*].input`
-- Every `fanout` entry must have at least 1 input
-- When `op` is `"-"`, `input` must have exactly 1 element
-- When `op` is `"M"`, `input` must have an odd number of elements
-- Node ids must be unique and must not collide with PI ids; `pis` has no duplicates
-- Every `fanin` reference must point at an existing PI or node; PI references
-  use output index `0` and node references use a valid output index
-- Levels start at `1` and every fanin must come from a strictly lower level
-  (same-level dependencies are rejected in both modes)
-- `suport` must be a duplicate-free set of PI ids containing every PI the node
-  reads directly and the `suport` of every fanin node. This is enforced because
-  full mode sizes and reindexes truth tables by `suport`: an undeclared
-  dependency would silently produce wrong counts instead of failing
+The parser rejects malformed circuits instead of producing silent garbage:
 
-## Simulation modes
+- `fanout[*].input` indices must be valid positions in the node's `fanin`;
+  `invert` must have the same length; at least 1 input per output; `"-"`
+  requires exactly 1 input and `"M"` an odd number.
+- Node ids are unique and do not collide with PI ids; `pis` has no duplicates.
+- Every `fanin` reference points at an existing PI (output index `0`) or node
+  (valid output index).
+- Levels start at `1` and every fanin comes from a strictly lower level.
+- `suport` must be a duplicate-free superset check: it contains every PI read
+  directly plus the `suport` of every fanin node. Full mode sizes and
+  reindexes truth tables by `suport`, so an undeclared dependency would
+  silently produce wrong counts — hence it is validated up front.
 
-### `--mode auto`
+## 4. Simulation modes
 
-Default mode. The program decides as follows:
+The number of vectors to enumerate is `2^n_pis`, which quickly becomes the
+whole problem. The simulator has two strategies, plus an automatic chooser.
 
-- if the largest local support in the circuit is less than or equal to `25`, runs `full`
-- if it is greater than `25`, refuses automatic execution and asks for an explicit choice
+### 4.1 `--mode auto` (default)
 
-When `auto` receives `--start` or `--count`, it switches to `chunk`.
+- If the largest local support in the circuit is ≤ 25, run `full`.
+- Otherwise refuse and ask for an explicit choice.
+- If `--start`/`--count` are given, switch to `chunk`.
 
-### `--mode full`
-
-Forces full simulation using local truth tables, even for large circuits. This mode is useful when you want to compare performance, debug results, or know that the circuit fits in memory despite exceeding the automatic mode threshold.
-
-Restrictions:
-
-- `--start` and `--count` cannot be used with `--mode full`
-- `--binary` cannot be used with `--mode full`
-- the largest local support must still fit in the program's internal representation
-
-### `--mode chunk`
-
-Simulates a slice of the global truth table, represented by the range:
-
-```text
-[start, start + count)
+```bash
+cargo run --release -- circuit.json                 # auto
+cargo run --release -- circuit.json --count 64      # auto → chunk
 ```
 
-This mode exists for large circuits and for distributed execution across multiple independent jobs. Each job can generate a binary partial file, later combined with `merge`.
+### 4.2 `--mode full` — local truth tables
 
-The range is processed as parallel vertical blocks: the range is split into
-blocks of `--block-size` vectors (default `2^20`, auto-shrunk for small runs
-so every core gets work) and each rayon thread simulates the whole circuit
-over one block at a time, accumulating per-gate histograms. Peak memory is
-`threads × live signals × block size / 8` bytes — independent of the total
-`count` — so a single process can sweep very large ranges (e.g. 45 PIs).
+Full mode never materializes the global `2^n_pis` table. Each node is
+simulated over its **local support** only: if a node depends on `k` PIs, its
+truth table has `2^k` entries, regardless of how many PIs the circuit has.
+
+- Local PI tables are generated directly as bitsets.
+- When a fanin has a smaller support than the node consuming it, its table is
+  *stretched*: index bits for the missing PIs are inserted (a word-level
+  Morton-mask expansion) so both tables become addressable by the same
+  support.
+- Each fanout output is evaluated independently with the bit-parallel kernel
+  (section 5), producing its truth table and counts.
+- Counts stay over the local `2^k` table (`total = 2^k` in the report). This
+  loses nothing: every local pattern occurs exactly `2^(n_pis-k)` times in the
+  global table, so the frequencies — and therefore the entropies — are
+  identical to a global enumeration.
+
+Cost is driven by the **largest support**, not by the PI count, which is why
+the auto threshold looks at `max support ≤ 25`.
+
+```bash
+# force full simulation even past the auto threshold
+cargo run --release -- circuit.json --mode full -o full_states.txt
+```
+
+Restrictions: `--start`, `--count` and `--binary` are not accepted in full
+mode; the largest support must fit the internal representation (and forced
+full can be correct yet infeasible in time/memory).
+
+### 4.3 `--mode chunk` — sweeping a slice of the global table
+
+Chunk mode simulates an explicit range `[start, start + count)` of the global
+truth table. It exists for large circuits and for distributed execution.
+
+The range is processed as **vertical blocks**: it is split into blocks of
+`--block-size` vectors (default `2^20`, auto-shrunk for small runs so every
+core gets work) and each rayon thread simulates the *entire circuit* over one
+block at a time:
+
+- signals occupy `ceil(block/64)` 64-bit words and stay hot in cache across
+  topological levels;
+- PI words are generated analytically per block (section 5) — the global
+  vector list is never materialized;
+- per-gate histograms accumulate per thread and are reduced at the end with
+  exact integer additions, so the result is identical for any block size or
+  thread count;
+- peak memory is `threads × live signals × block_size / 8` bytes —
+  **independent of the total `count`** — so a single process can sweep a
+  45-PI table.
+
+```bash
+# one process, whole table (count optional when n_pis <= 63)
+cargo run --release -- circuit.json --mode chunk -o states.txt
+
+# explicit slice, saved as a binary partial for later merging
+cargo run --release -- circuit.json --mode chunk --start 0 --count 1048576 \
+  --binary part_0.bin -o part_0.txt
+
+# a second job takes the next slice (e.g. on another machine)
+cargo run --release -- circuit.json --mode chunk --start 1048576 --count 1048576 \
+  --binary part_1.bin
+
+# combine the partials into a final report
+cargo run --release -- merge part_0.bin part_1.bin -o merged.txt
+
+# query one gate's energy from saved partials, without re-simulating
+cargo run --release -- energy 42 part_0.bin part_1.bin --json
+```
 
 Rules:
 
-- `--start` is optional, defaults to `0`
-- `--count` is optional only when the number of PIs is `<= 63`
-- `--block-size` is optional; it only affects speed/memory, never the results
-- `--binary` writes the partial result in binary format
-- `[start, start + count)` must lie inside the truth table: `start + count <= 2^n_pis`.
-  Out-of-range vectors would wrap around and silently count patterns more than
-  once, so the program rejects them
-- before simulating, the program estimates the peak memory
-  (threads × (live signal vectors × words per block + histogram accumulators))
-  and refuses to run when the estimate exceeds the available memory reported
-  by the OS, suggesting the largest power-of-two `--block-size` that fits.
-  Set `CIRCUIT_SIM_FORCE_MEM=1` to bypass the check
+- `--start` defaults to `0`; `--count` is optional only when `n_pis ≤ 63`;
+  chunk supports up to 64 PIs.
+- `--block-size` only affects speed/memory, never results.
+- `start + count ≤ 2^n_pis` is enforced — out-of-range vectors would wrap
+  around and silently count patterns twice.
+- Before allocating, the program estimates peak memory
+  (threads × (signal words per block + histogram accumulators)) and refuses to
+  run past the available memory reported by the OS, suggesting the largest
+  power-of-two `--block-size` that fits. `CIRCUIT_SIM_FORCE_MEM=1` bypasses
+  the check.
+- `scripts/run_parallel_chunks.py` is only needed to spread slices across
+  multiple machines; one process already sweeps large tables alone.
 
-## Command-line interface
+## 5. The bit-parallel kernel
 
-### Simulation
+Everything above runs on the same evaluation core (`sim/shared.rs`), which
+processes **64 input vectors per CPU word**. A signal is a `Vec<u64>` where
+bit `i` of word `w` holds the signal's value on vector `64·w + i`.
+
+### 5.1 Generating PI words analytically
+
+On vector `v`, PI `j` has value `(v >> j) & 1` — it toggles with period
+`2^(j+1)`. For `j < 6` the pattern fits inside a word and is a constant
+(`0xAAAA…`, `0xCCCC…`, `0xF0F0…`, …) possibly rotated for unaligned starts;
+for `j ≥ 6` a word is at most two contiguous runs, built from the block
+position. No PI vector is ever stored globally.
+
+For the half adder (4 vectors in the low bits of one word):
+
+```text
+a = pi0 → 0b…1010        (toggles every vector)
+b = pi1 → 0b…1100        (toggles every 2 vectors)
+```
+
+### 5.2 Evaluating an output (`eval_output_words`)
+
+Per fanout output, for each word:
+
+- inversions are folded in with an XOR mask (`x ^ 0` = identity,
+  `x ^ !0` = NOT) — no operand is copied or pre-masked;
+- `&`, `|`, `^` fold across the inputs word by word; `-` is a (possibly
+  inverted) copy;
+- `M` (majority of any odd N) uses a **word-level adder tree**: a per-bit
+  binary counter kept in `u64` registers sums the N inputs across all 64
+  lanes at once, then a bitwise MSB-first comparison marks the lanes where
+  the sum reaches `N/2 + 1`;
+- out-of-range bits of the last word are masked once on the result.
+
+Half adder again, one word per signal:
+
+```text
+n1 = a & b                = 1010 & 1100          = 1000
+n2 = a & ~n1              = 1010 & 0111          = 0010
+n3 = b & ~n1              = 1100 & 0111          = 0100
+po0 = ~n2 & ~n3           = 1101 & 1011          = 1001
+po1 = ~n3 & b             = 1011 & 1100          = 1000
+```
+
+— five word-ops replace twenty per-vector gate evaluations; with full words
+the ratio is 64×.
+
+### 5.3 Counting joint input patterns (`compute_joint_counts`)
+
+The joint histogram of `n` fanin signals is counted with a mask-refinement
+tree: start from the word mask and split it by one signal at a time
+(`m & ~s`, `m & s`), so each word costs about `2^(n+1)` ANDs instead of
+`n · 2^n`; the leaves are popcounted into the `2^n` histogram slots. For node
+2 of the half adder (`signals = a, b`, mask `1111`):
+
+```text
+split by a:  0101 (a=0)               1010 (a=1)
+split by b:  0001 (00)  0100 (01)     0010 (10)  1000 (11)
+popcount  →  input_joint = [1, 1, 1, 1]
+```
+
+### 5.4 Output joint as a pushforward
+
+The joint **output** histogram is never counted over the output words. Every
+output is a deterministic function of the node's joint fanin pattern, so
+`output_joint` is the *pushforward* of `input_joint`: each input pattern is
+mapped once to its output pattern and the count moved. This costs
+`O(2^n_inputs)` per node — independent of the number of simulated vectors and
+of `2^n_outputs` — so nodes with many outputs (e.g. wide fanout-garbage
+nodes) do not blow up simulation time. In chunk mode, blocks accumulate only
+input histograms; output histograms are materialized once after the final
+reduce. For node 2: `input_joint = [1,1,1,1]`, AND maps patterns
+`00,01,10 → 0` and `11 → 1`, giving `output_joint = [3, 1]`.
+
+### 5.5 Memory management
+
+Signals are reference-counted and released as soon as the last consumer has
+been simulated, reducing peak memory in both modes.
+
+## 6. Command-line interface
 
 ```bash
 circuit_sim <input.json> [-o states.txt] [--no-report] [--mode auto|full|chunk] \
   [--start <u64>] [--count <u64>] [--block-size <u64>] [--binary <partial.bin>]
-```
-
-`--no-report` skips writing the state-counts file; the process still prints
-`total_circuit_entropy` on stdout. Useful when only the total matters.
-
-Examples:
-
-```bash
-# automatic mode
-cargo run --release -- circuit.json
-
-# force full simulation
-cargo run --release -- circuit.json --mode full -o full_states.txt
-
-# manual chunk
-cargo run --release -- circuit.json --mode chunk --start 0 --count 1048576 \
-  --binary part_0.bin -o part_0.txt
-
-# auto switches to chunk when start/count are provided
-cargo run --release -- circuit.json --count 64 -o quick_chunk.txt
-```
-
-### Merging partials
-
-```bash
 circuit_sim merge <p1.bin> [p2.bin ...] [-o merged.txt]
-```
-
-Example:
-
-```bash
-cargo run --release -- merge part_0.bin part_1.bin -o merged.txt
-```
-
-### Local energy from saved partials
-
-```bash
 circuit_sim energy <gate_id> <p1.bin> [p2.bin ...] [--json]
-```
-
-Example:
-
-```bash
-cargo run --release -- energy 42 part_0.bin part_1.bin --json
-```
-
-The command reads the new binary partial format, merges only the requested gate
-counts, and returns `H(input_joint) - H(output_joint)` for that gate. It does
-not simulate the circuit.
-
-### Server mode (repeated evaluations)
-
-```bash
 circuit_sim serve
 ```
 
-Starts a long-lived JSONL server on stdin/stdout for repeated in-process
-evaluations (e.g. a synthesis loop) without paying process spawn + temp file +
-report parsing per call. One JSON request per line, one JSON response per line
-(flushed after every request):
+`--no-report` skips the state-counts file; the process still prints
+`total_circuit_entropy` on stdout. `energy` reads binary partials, merges only
+the requested gate and returns its `H(input_joint) - H(output_joint)` without
+simulating.
+
+## 7. Server mode (repeated evaluations)
+
+`circuit_sim serve` starts a long-lived JSONL server on stdin/stdout for
+repeated in-process evaluations (e.g. a synthesis loop) without paying process
+spawn + temp files + report parsing per call. One JSON request per line, one
+response per line (flushed after every request):
 
 ```text
 {"cmd":"ping"}
@@ -241,23 +400,20 @@ report parsing per call. One JSON request per line, one JSON response per line
   → {"ok":true,"bye":true}
 ```
 
-- `mode` defaults to `auto`: full when the largest support is ≤ 25, otherwise
-  a whole-table chunk sweep
-- `nodes` is included only when `per_gate` is true; `energy` is
-  `H(input_joint) − H(output_joint)` per gate
-- any error (parse, validation, memory guard, internal panic) is reported as
-  `{"ok":false,"error":"..."}` without killing the server
-- the Python wrapper (`circuitropy.iron_server.IronSimServer` /
-  `Circuitropy.update_entropy` / `Circuitropy.gate_energies`) uses this mode
-  automatically
+- `nodes` is included only when `per_gate` is true.
+- Any error (parse, validation, memory guard, internal panic) is reported as
+  `{"ok":false,"error":"..."}` without killing the server.
+- The Python wrapper (`circuitropy.iron_server.IronSimServer`,
+  `Circuitropy.update_entropy`, `Circuitropy.gate_energies`) uses this mode
+  automatically.
 
 ### Incremental sessions (synthesis oracle)
 
 The server also hosts one stateful incremental session: global truth tables
-(2^n_pis bits per node output, capped at 24 PIs) plus per-gate histograms and
-energies stay cached between requests, and every edit re-simulates **only the
-edited gate and its transitive fanout**. All counts remain exact integers, so
-the state is always bit-identical to a from-scratch simulation.
+(`2^n_pis` bits per node output, capped at 24 PIs) plus per-gate histograms
+and energies stay cached between requests, and every edit re-simulates **only
+the edited gate and its transitive fanout**. All counts remain exact integers,
+so the state is always bit-identical to a from-scratch simulation.
 
 ```text
 {"cmd":"inc_init","pis":[...],"pos":[...]?}          start empty
@@ -272,8 +428,8 @@ the state is always bit-identical to a from-scratch simulation.
 ```
 
 Edits respond with `energy` (of the edited gate), `total_entropy` and
-`recomputed` (size of the recomputed cone). Cycles, removals of gates still
-in use, and output-index breakage are rejected before any state changes.
+`recomputed` (size of the recomputed cone). Cycles, removals of gates still in
+use, and output-index breakage are rejected before any state changes.
 `suport`/`level` are not needed on input — `inc_overview` recomputes both, and
 its output parses back through the regular parser.
 
@@ -292,7 +448,7 @@ Measured on a 2000-gate / 16-PI circuit: frontier `add_gate` ≈ 0.11 ms and
 `remove_gate` ≈ 0.08 ms per edit (~108× faster than re-simulating the whole
 circuit); `replace_gate` costs proportionally to the affected cone.
 
-### Rust library API
+## 8. Rust library API
 
 The crate is also usable as a library, without any disk I/O:
 
@@ -309,19 +465,18 @@ exiting the process; `load_circuit`, `process_circuit`, `simulate_chunk`,
 `pushforward_output_joint`, `entropy`, `local_entropy` and `NodeResult` are
 also re-exported at the crate root.
 
-## Generated outputs
+## 9. Output formats
 
 ### Text report
 
-The text output is compact JSON. Pattern labels are omitted to reduce file size;
-the array index is the pattern number. For example,
-`input_patterns_count=[2,3,2,1]` means pattern `0` occurred twice, pattern `1`
-occurred three times, pattern `2` occurred twice, and pattern `3` occurred once.
+Compact JSON; pattern labels are omitted and the array index is the pattern
+number (`input_patterns_count=[2,3,2,1]` means pattern `0` occurred twice,
+pattern `1` three times, …):
 
 ```json
 {
   "format": "circuitropy-counts-v2",
-  "pis": 2,
+  "pis": 3,
   "nodes": [
     {
       "gate": 4,
@@ -337,10 +492,7 @@ occurred three times, pattern `2` occurred twice, and pattern `3` occurred once.
 
 ### Binary partial file
 
-Binary format version 5 replaces the older partial format. Older partials are
-not read by this version.
-
-Header, little-endian:
+Binary format version 5 (older partials are not read). Header, little-endian:
 
 ```text
   magic[4]       = "CSIM"
@@ -367,119 +519,41 @@ Each record:
 
 The raw payload stores `input_joint` followed by `output_joint`. Counts are
 LEB128 varints and histogram runs use tags for zero runs, repeated values, and
-literal runs. The writer compresses each compact record payload with LZ4 and
-stores the compressed form only when it is smaller than raw.
+literal runs. Each record is LZ4-compressed and the compressed form is stored
+only when smaller than raw. `merge` validates `circuit_hash`, `n_pis`, the
+record schema and overlap between `[start, start + count)` ranges.
 
-The merge validates:
+## 10. Code organization
 
-- `circuit_hash`
-- `n_pis`
-- record schema
-- overlap between `[start, start + count)` ranges
+- `main.rs` — binary bootstrap · `lib.rs` — module registration
+- `cli.rs` — command-line parsing · `app.rs` — orchestration of sim/merge flows
+- `circuit.rs` — circuit domain and JSON parser
+- `stats.rs` — entropy from counts
+- `sim/shared.rs` — bit-parallel kernel and shared utilities (section 5)
+- `sim/full.rs` — full simulation · `sim/chunk.rs` — chunk simulation
+- `incremental.rs` — incremental engine · `server.rs` — JSONL server
+- `api.rs` — library entry points
+- `io/report.rs` — text output · `io/partial_bin.rs` — binary partials
 
-## How the program works
-
-### 1. Circuit representation
-
-The circuit is loaded into:
-
-- `Circuit`: PIs, POs, gates, topological levels, and metadata
-- `Gate`: fanins, fanouts (each with op, input indices, and inversions), local support
-- `NodeResult`: final joint input/output counts for each node
-
-### 2. `full` mode
-
-Each node is simulated over its local support:
-
-- Local PIs are generated as bitsets
-- Intermediate signals can be expanded from a smaller support to a larger one
-- Each `fanout` output is evaluated independently, producing its truth table and counts
-
-This mode works well when the circuit's largest support is moderate.
-
-### 3. `chunk` mode
-
-Instead of materializing local tables per node, `chunk` mode simulates a range of the global truth table, split into vertical blocks processed in parallel:
-
-- The range `[start, start + count)` is divided into blocks of `--block-size` vectors
-- Each rayon thread simulates the entire circuit over one block at a time:
-  signals occupy `ceil(block / 64)` 64-bit words and stay hot in cache across levels
-- PIs are generated analytically per block, without materializing global vectors
-- Per-gate histograms are accumulated per thread and reduced at the end;
-  sums are exact integer additions, so results are deterministic and identical
-  for any block size
-- Peak memory does not depend on the total `count`
-- Results can be saved as partials for later merging
-
-### 4. Bit-parallel kernel
-
-The evaluation kernel (`eval_output_words`) is generalized for N inputs:
-
-- Applies per-input inversion as indicated in the `fanout`
-- Computes the operation (`AND`, `OR`, `XOR`, `Majority`, `Wire`)
-- Counts the 2^N joint input combinations via popcount
-
-For `Majority` with arbitrary odd N inputs, it uses a word-level adder tree to efficiently compute the threshold.
-
-The joint **output** distribution is never counted over the output signal
-words. Every output is a deterministic function of the node's joint fanin
-pattern, so `output_joint` is derived as the pushforward of `input_joint`:
-each input pattern is mapped to its output pattern once and the counts are
-moved. This costs O(2^n_inputs) per node — independent of the number of
-simulated vectors and of 2^n_outputs — so nodes with many outputs (e.g. wide
-fanout-garbage nodes) no longer blow up simulation time. In chunk mode, blocks
-accumulate only input histograms; the output histograms are materialized once
-after the final reduce.
-
-### 5. Memory management
-
-The program uses reference counting to release intermediate signals as soon as they are no longer needed. This reduces peak memory usage in both `full` and `chunk` modes.
-
-## Code organization
-
-`src/` structure:
-
-- `main.rs`: binary bootstrap
-- `lib.rs`: module registration
-- `cli.rs`: command-line parsing
-- `app.rs`: orchestration of simulation and merge flows
-- `circuit.rs`: circuit domain and JSON parser
-- `stats.rs`: entropy from counts
-- `sim/shared.rs`: generalized bit-parallel kernel and shared utilities
-- `sim/full.rs`: full simulation
-- `sim/chunk.rs`: chunk simulation
-- `io/report.rs`: compact JSON text output
-- `io/partial_bin.rs`: compact binary partial read, write, merge, and local energy lookup
-
-## Building
+## 11. Building
 
 ```bash
 cargo build --release
-```
 
-Recommended optimization for the local CPU:
-
-```bash
+# recommended: optimize for the local CPU (AVX2/AVX-512/BMI2 where available)
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
-## Limits and notes
+Omit `target-cpu=native` if the binary must be portable across CPUs.
 
-- `chunk` supports up to `64` PIs
-- `chunk` without `--count` only works when `n_pis <= 63`
-- `chunk` validates `start + count <= 2^n_pis` and estimates peak memory
-  before allocating (see the chunk mode rules above)
-- `chunk` memory is bounded by the block size, not by `count`; a single
-  process can sweep a 45-PI table, and `scripts/run_parallel_chunks.py` is
-  only needed to distribute work across multiple machines
-- `full` depends on the size of the largest local support, not just the total number of PIs
-- Forced `full` may be correct but still infeasible in memory/time for some circuits
-- Automatic mode is conservative by design
+## 12. Choosing a mode — summary
 
-## Recommended workflow
-
-- Use `auto` for small or medium circuits.
-- Use `--mode full` when you want to force full simulation by local support.
-- Use `--mode chunk --count ... --binary ...` for large circuits or distributed execution.
-- Use `merge` to combine partials from the entire circuit into a final report.
-- Use `energy <gate_id> ... --json` to query one gate from saved partials.
+| Situation | Use |
+|---|---|
+| Small/medium circuits (max support ≤ 25) | `auto` (runs `full`) |
+| Large support but you know it fits | `--mode full` |
+| Many PIs, single machine | `--mode chunk` (block-parallel, memory bounded by `--block-size`) |
+| Many PIs, several machines | `--mode chunk --start/--count --binary` per job + `merge` |
+| One gate's energy after the fact | `energy <gate_id> <partials...>` |
+| Repeated evaluations from a loop | `serve` (JSONL) |
+| Gate-level edits with instant feedback | incremental session (`inc_*` / `Circuitropy.incremental()`) |
