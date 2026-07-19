@@ -100,7 +100,9 @@ ignore = [
 "tests/*" = ["B011"]
 
 [tool.mypy]
-python_version = "3.10"
+# python_version deliberately unset: mypy segue a versão do interpretador do
+# job, evitando rejeitar stubs de dependências que usam sintaxe mais nova
+# (ex.: numpy >= 2.5 usa `type` statements do PEP 695, exclusivos do 3.12+).
 packages = ["circuitropy"]
 warn_redundant_casts = true
 no_implicit_optional = true
