@@ -4,52 +4,76 @@
   <img src="logo.svg" alt="Circuitropy logo" width="100%">
 </p>
 
-Circuitropy is a Python library for inspecting combinational digital circuits from Verilog netlists, transforming them as editable DAGs, and estimating their information loss through Shannon entropy.
+Circuitropy is a Python library for inspecting combinational digital circuits
+from Verilog netlists, transforming them as editable DAGs, and estimating their
+information loss through Shannon entropy.
 
-It helps compare original and optimized circuit structures by parsing Verilog, exporting JSON or reconstructed Verilog, rendering DAG images, applying transformations, and computing Landauer-related entropy with a bundled Rust simulator.
+In practice, it lets you:
 
-The main advantages are a compact Python API, direct access to the internal `pi`, `po`, and `node` representation, reproducible optimization flows, visual inspection support, and batch CSV reporting for experiments across many netlists.
+- **Parse** a Verilog netlist into a simple internal representation (`pi`,
+  `po`, `node`) that you can inspect and edit directly.
+- **Measure** size, depth and Landauer-related entropy, using a bundled Rust
+  simulator for the entropy runs.
+- **Transform** circuits with energy-oriented (EO) and depth-oriented (DO)
+  passes, external ABC scripts, or your own passes chained in a pipeline.
+- **Compare** the original and optimized versions of a circuit, side by side or
+  in batch over a directory of netlists (CSV report).
+- **Export** results as versioned JSON, reconstructed Verilog, or DAG images.
 
-Highlights:
+Everything is available both as a Python API and as an installed `circuitropy`
+command-line tool.
 
-- **Installed CLI** — `circuitropy analyze | compare | optimize | batch | visualize | doctor`.
-- **Versioned JSON circuits** — `from_json`/`to_json` with schema validation and automatic upgrade of legacy files.
-- **Extensible pass pipeline** — chain EO/DO, ABC scripts and your own passes with per-step metrics.
-- **ABC integration** — `run_abc()` and energy trajectories after each synthesis step.
-- **Typed API** — ships `py.typed`; checked with mypy and Ruff.
+## Start guide
 
-## Quick start
+You need `python3` (3.10+) and `cargo` (Rust) installed.
 
-The repository ships a setup script that installs the Python dependencies and
-builds both Rust binaries (`iron_circuit_sim` for `update_entropy()` and
-`eo_do_rs` for `apply()`) with native CPU optimizations enabled:
+**1. Install.** From the repository root, run the setup script — it installs
+the Python package with its dependencies and builds the two bundled Rust
+binaries:
 
 ```bash
 ./fast_start.sh
 ```
 
-Flags (combinable):
-
-| Flag | Effect |
-|---|---|
-| `--dev` | Also install the `dev` extra (`pytest`, `ruff`, `mypy`, `build`, `twine`, ...). |
-| `--docs` | Also install the `docs` extra (MkDocs Material). |
-| `--no-native` | Drop `RUSTFLAGS="-C target-cpu=native"` for portable binaries. |
-| `--help` | Print usage. |
-
-Example for a full development machine:
+**2. Check the environment.**
 
 ```bash
-./fast_start.sh --dev --docs
+circuitropy doctor
 ```
 
-The script aborts early if `python3` or `cargo` is missing. If you prefer to do
-each step by hand, follow the section below.
+**3. Analyze your first circuit.**
 
-## Installation
+```bash
+circuitropy analyze test_files/half_adder.v
+```
 
-Dependencies are declared only in `pyproject.toml`, as extras. From the
-repository root:
+Or from Python:
+
+```python
+from circuitropy import ENERGY_ORIENTED, Circuitropy
+
+tb = Circuitropy("test_files/half_adder.v")   # parse the netlist
+tb.update_entropy()                           # run the entropy simulation
+optimized = tb.copy().apply(ENERGY_ORIENTED)  # apply an EO pass on a copy
+tb.to_json("half_adder.json")                 # export as versioned JSON
+```
+
+Other useful CLI commands:
+
+```bash
+circuitropy compare original.v optimized.v            # side-by-side metrics
+circuitropy optimize circuit.v --method eo -o out.json
+circuitropy optimize circuit.aig --backend abc --script "balance; rewrite"
+circuitropy batch benchmarks/ -o results.csv          # CSV report for a directory
+circuitropy visualize circuit.v --metric energy       # render the DAG
+```
+
+See the [CLI documentation](documentation/docs/cli/cli.md) for all options.
+
+## Manual installation
+
+If you prefer not to use `fast_start.sh`, install the package with pip.
+Dependencies are declared only in `pyproject.toml`, as extras:
 
 ```bash
 python -m pip install -e ".[viz]"     # runtime + DAG rendering
@@ -63,29 +87,34 @@ python -m pip install -e ".[dev]"     # development (viz + test + docs + tooling
 | `docs` | `mkdocs-material` |
 | `dev` | `viz` + `test` + `docs` + `ruff`, `mypy`, `build`, `twine` |
 
-Installing the package provides the `circuitropy` command:
+Then build the two Rust binaries once:
 
 ```bash
-circuitropy doctor                                    # diagnose the environment
-circuitropy analyze circuit.v                         # size/depth/entropy
-circuitropy compare original.v optimized.v            # side-by-side metrics
-circuitropy optimize circuit.v --method eo -o out.json
-circuitropy optimize circuit.aig --backend abc --script "balance; rewrite"
-circuitropy batch benchmarks/ -o results.csv          # replaces run_tests.py
-circuitropy visualize circuit.v --metric energy
+# Entropy simulator, used by update_entropy()
+cd circuitropy/iron_circuit_sim && RUSTFLAGS="-C target-cpu=native" cargo build --release && cd ../..
+
+# EO/DO transformer, used by apply()
+cd circuitropy/eo_do_rs && RUSTFLAGS="-C target-cpu=native" cargo build --release && cd ../..
 ```
 
-See the [CLI documentation](documentation/docs/cli/cli.md) for details.
+`RUSTFLAGS="-C target-cpu=native"` enables CPU-specific optimizations and
+produces a noticeably faster binary on the machine that compiled it; omit it if
+you need a binary portable across different CPUs. `fast_start.sh` accepts the
+same trade-off via flags: `--dev`, `--docs`, `--no-native`, `--help`.
 
-The entropy simulator is a Rust binary bundled under `circuitropy/iron_circuit_sim/`. Build it once before calling `update_entropy()`:
+If the EO/DO binary is missing, `apply()` falls back to the Python reference
+implementation and emits a `RuntimeWarning`. Environment variables:
 
-```bash
-cd circuitropy/iron_circuit_sim
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-```
+| Variable | Effect |
+|---|---|
+| `CIRCUITROPY_EODO_BACKEND=rust` | Turn a missing binary into an error. |
+| `CIRCUITROPY_EODO_BACKEND=python` | Force the Python implementation. |
+| `CIRCUITROPY_EODO_BIN=/path/to/eo_do_rs` | Override the binary location. |
 
-To inspect the local entropic contribution of a gate, keep chunk partials during
-the entropy run and query them afterward:
+## Inspecting entropy per gate
+
+To inspect the local entropic contribution of a gate, keep chunk partials
+during the entropy run and query them afterward:
 
 ```python
 tb.update_entropy(chunks=8, save_entropy=True)
@@ -93,29 +122,11 @@ gate_energy = tb.energy_in(42)
 ```
 
 Here "energy" means the local entropy difference
-`H(input_joint) - H(output_joint)` in bits. `energy_in()` requires saved partials
-from `update_entropy(..., save_entropy=True)` and does not run a new simulation.
+`H(input_joint) - H(output_joint)` in bits. `energy_in()` requires saved
+partials from `update_entropy(..., save_entropy=True)` and does not run a new
+simulation.
 
-The EO/DO optimizations used by `apply()` are implemented in a second Rust binary bundled under `circuitropy/eo_do_rs/` and parallelized with [`rayon`](https://crates.io/crates/rayon). Build it once before calling `apply(ENERGY_ORIENTED)` or `apply(DEPTH_ORIENTED)`:
-
-```bash
-cd circuitropy/eo_do_rs
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-```
-
-The `RUSTFLAGS="-C target-cpu=native"` flag enables CPU-specific optimizations (AVX2, AVX-512, BMI2, etc.) and produces a noticeably faster binary on the machine that compiled it. Omit it if you need a binary portable across different CPUs.
-
-If the binary is missing, `apply()` falls back to the Python reference implementation and emits a `RuntimeWarning`. Set `CIRCUITROPY_EODO_BACKEND=rust` to turn the missing binary into an error, or `CIRCUITROPY_EODO_BACKEND=python` to force the Python path. Use `CIRCUITROPY_EODO_BIN=/path/to/eo_do_rs` to override the binary location.
-
-To build package artifacts:
-
-```bash
-python -m build
-```
-
-Artifacts will be created in `dist/`.
-
-## Full Documentation
+## Full documentation
 
 The complete documentation is in [`documentation/docs`](documentation/docs).
 Start with:
