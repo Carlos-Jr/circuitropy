@@ -6,7 +6,7 @@ A `Circuitropy` object stores the circuit in memory through the `file_name`,
 ```python
 from circuitropy import Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v")
+tb = Circuitropy("tests/fixtures/half_adder.v")
 
 print(tb.pi)
 print(tb.po)

@@ -7,7 +7,7 @@ image.
 ```python
 from circuitropy import Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v")
+tb = Circuitropy("tests/fixtures/half_adder.v")
 tb.visualize_dag(
     output_path="half_adder_horizontal.png",
     orientation="horizontal",
@@ -35,7 +35,7 @@ tb.visualize_dag(
 
 ## Examples
 
-The images below are generated from `test_files/half_adder.v`.
+The images below are generated from `tests/fixtures/half_adder.v`.
 
 ### Horizontal layout
 
@@ -55,7 +55,7 @@ rendering:
 ```python
 from circuitropy import ENERGY_ORIENTED, Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v").apply(ENERGY_ORIENTED)
+tb = Circuitropy("tests/fixtures/half_adder.v").apply(ENERGY_ORIENTED)
 tb.visualize_dag(
     output_path="dag_multi_output_test.png",
     orientation="horizontal",

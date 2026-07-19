@@ -113,7 +113,7 @@ def test_write_verilog_supports_multi_output_nodes(tmp_path: Path) -> None:
 
 
 def test_sin_epfl_entropy_matches_expected_value() -> None:
-    tb = Circuitropy("test_files/EPFL/sin.v")
+    tb = Circuitropy("tests/fixtures/sin.v")
 
     assert tb.file_name == "sin.v"
     assert tb.pi

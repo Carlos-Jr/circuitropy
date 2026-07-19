@@ -12,7 +12,7 @@ Creates a circuit object. When `verilog_path` is provided, the library parses
 the Verilog file immediately.
 
 ```python
-tb = Circuitropy("test_files/half_adder.v")
+tb = Circuitropy("tests/fixtures/half_adder.v")
 blank = Circuitropy()
 ```
 
@@ -34,7 +34,7 @@ Reprocesses `self.verilog_path` and updates `file_name`, `pi`, `po`, and
 
 ```python
 tb = Circuitropy()
-tb.verilog_path = "test_files/half_adder.v"
+tb.verilog_path = "tests/fixtures/half_adder.v"
 overview = tb.generate_overview()
 ```
 

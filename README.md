@@ -44,7 +44,7 @@ circuitropy doctor
 **3. Analyze your first circuit.**
 
 ```bash
-circuitropy analyze test_files/half_adder.v
+circuitropy analyze tests/fixtures/half_adder.v
 ```
 
 Or from Python:
@@ -52,10 +52,10 @@ Or from Python:
 ```python
 from circuitropy import ENERGY_ORIENTED, Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v")   # parse the netlist
-tb.update_entropy()                           # run the entropy simulation
-optimized = tb.copy().apply(ENERGY_ORIENTED)  # apply an EO pass on a copy
-tb.to_json("half_adder.json")                 # export as versioned JSON
+tb = Circuitropy("tests/fixtures/half_adder.v")  # parse the netlist
+tb.update_entropy()                              # run the entropy simulation
+optimized = tb.copy().apply(ENERGY_ORIENTED)     # apply an EO pass on a copy
+tb.to_json("half_adder.json")                    # export as versioned JSON
 ```
 
 Other useful CLI commands:

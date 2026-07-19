@@ -17,7 +17,7 @@ The result is also stored in `tb.entropy`.
 ```python
 from circuitropy import Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v")
+tb = Circuitropy("tests/fixtures/half_adder.v")
 energy = tb.update_entropy(chunks=2, parallel_chunks=2)
 
 print(energy)
@@ -40,7 +40,7 @@ partials automatically.
 ```python
 from circuitropy import Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v")
+tb = Circuitropy("tests/fixtures/half_adder.v")
 tb.update_entropy(chunks=8, save_entropy=True)
 
 gate_energy = tb.energy_in(42)

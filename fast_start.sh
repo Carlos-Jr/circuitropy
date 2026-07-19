@@ -90,7 +90,7 @@ if [[ -x "$SIM_BIN" && -x "$EODO_BIN" ]]; then
     log "  $SIM_BIN"
     log "  $EODO_BIN"
     log "Environment ready. Try:"
-    log "  $PY_BIN -c 'from circuitropy import Circuitropy; tb = Circuitropy(\"test_files/half_adder.v\"); print(tb.file_name, tb.pi, tb.po)'"
+    log "  $PY_BIN -c 'from circuitropy import Circuitropy; tb = Circuitropy(\"tests/fixtures/half_adder.v\"); print(tb.file_name, tb.pi, tb.po)'"
 else
     err "Build finished but one of the binaries is missing"
     exit 1

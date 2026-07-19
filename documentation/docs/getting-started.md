@@ -106,7 +106,7 @@ Input paths can be absolute or relative to the current working directory.
 ```python
 from circuitropy import Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v")
+tb = Circuitropy("tests/fixtures/half_adder.v")
 
 print(tb.file_name)
 print(tb.pi)
@@ -122,7 +122,7 @@ preserved:
 ```python
 from circuitropy import ENERGY_ORIENTED, Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v")
+tb = Circuitropy("tests/fixtures/half_adder.v")
 optimized = tb.copy().apply(ENERGY_ORIENTED)
 ```
 

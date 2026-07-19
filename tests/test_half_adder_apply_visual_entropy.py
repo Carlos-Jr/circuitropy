@@ -21,7 +21,7 @@ def test_half_adder_depth_and_energy_visual_entropy(
     mplconfigdir.mkdir(exist_ok=True)
     monkeypatch.setenv("MPLCONFIGDIR", str(mplconfigdir))
 
-    original_tb = Circuitropy("test_files/half_adder.v")
+    original_tb = Circuitropy("tests/fixtures/half_adder.v")
     depth_tb = original_tb.copy().apply(DEPTH_ORIENTED)
     energy_tb = original_tb.copy().apply(ENERGY_ORIENTED)
 

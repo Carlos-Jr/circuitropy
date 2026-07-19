@@ -47,7 +47,7 @@ jobs:
       - name: Smoke-test CLI
         run: |
           circuitropy doctor
-          circuitropy analyze test_files/half_adder.v
+          circuitropy analyze tests/fixtures/half_adder.v
 
   rust-tests:
     runs-on: ubuntu-latest

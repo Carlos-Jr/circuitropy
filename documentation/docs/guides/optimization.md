@@ -63,7 +63,7 @@ only affects performance.
 ```python
 from circuitropy import ENERGY_ORIENTED, Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v")
+tb = Circuitropy("tests/fixtures/half_adder.v")
 tb.apply(ENERGY_ORIENTED)
 ```
 
@@ -72,7 +72,7 @@ To keep the original circuit:
 ```python
 from circuitropy import DEPTH_ORIENTED, ENERGY_ORIENTED, Circuitropy
 
-original = Circuitropy("test_files/half_adder.v")
+original = Circuitropy("tests/fixtures/half_adder.v")
 
 depth_tb = original.copy().apply(DEPTH_ORIENTED)
 energy_tb = original.copy().apply(ENERGY_ORIENTED)
@@ -83,7 +83,7 @@ energy_tb = original.copy().apply(ENERGY_ORIENTED)
 ```python
 from circuitropy import ENERGY_ORIENTED, Circuitropy
 
-original = Circuitropy("test_files/half_adder.v")
+original = Circuitropy("tests/fixtures/half_adder.v")
 optimized = original.copy().apply(ENERGY_ORIENTED)
 
 original_energy = original.update_entropy(chunks=None)
@@ -95,7 +95,7 @@ print(optimized_energy)
 
 ## Half adder comparison
 
-The table below uses `test_files/half_adder.v` and `update_entropy(chunks=None)`.
+The table below uses `tests/fixtures/half_adder.v` and `update_entropy(chunks=None)`.
 
 | Circuit | Gates | Levels | Energy (bits) |
 |---|---:|---:|---:|

@@ -16,7 +16,7 @@ from circuitropy import (
 from circuitropy.cli import main as cli_main
 from circuitropy.passes import OptimizationContext
 
-HALF_ADDER = "test_files/half_adder.v"
+HALF_ADDER = "tests/fixtures/half_adder.v"
 
 
 def test_to_json_writes_versioned_document(tmp_path: Path) -> None:

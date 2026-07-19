@@ -36,7 +36,7 @@ total Shannon entropy related to information loss at logic gates.
 ```python
 from circuitropy import ENERGY_ORIENTED, Circuitropy
 
-tb = Circuitropy("test_files/half_adder.v")
+tb = Circuitropy("tests/fixtures/half_adder.v")
 
 original_energy = tb.update_entropy(chunks=None)
 optimized = tb.copy().apply(ENERGY_ORIENTED)
