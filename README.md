@@ -70,6 +70,15 @@ circuitropy visualize circuit.v --metric energy       # render the DAG
 
 See the [CLI documentation](documentation/docs/cli/cli.md) for all options.
 
+The repository only ships the minimal fixtures used by the tests; the full
+benchmark collections (EDGE, EPFL, BCGEN adders) are kept in a dedicated
+repository, [verilog-benchmarks](https://github.com/Carlos-Jr/verilog-benchmarks):
+
+```bash
+git clone https://github.com/Carlos-Jr/verilog-benchmarks.git
+circuitropy batch verilog-benchmarks/EDGE -o results.csv
+```
+
 ## Manual installation
 
 If you prefer not to use `fast_start.sh`, install the package with pip.
