@@ -5,11 +5,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::circuit::{Circuit, FanoutEntry, Op};
+use crate::circuit::{Circuit, FaninJoint, FanoutEntry, Op};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeResult {
     pub gate_id: u32,
+    /// Number of distinct signals the gate's outputs actually read, which is
+    /// not `fanin.len()`. See [`crate::circuit::fanin_joint_map`].
     pub n_inputs: usize,
     pub n_outputs: usize,
     pub total: u64,
@@ -256,19 +258,26 @@ pub(crate) fn compute_joint_counts(
 /// Every fanout output is a deterministic function of the gate's joint fanin
 /// pattern, so the output histogram is the pushforward of the input histogram:
 /// map each input pattern to its output pattern and move the count. Cost is
-/// O(2^n_inputs × Σ|fanout inputs|), independent of both the number of
-/// simulated vectors and 2^n_outputs (except for the final dense allocation) —
-/// counting output patterns over signal words would instead cost
-/// O(2^n_outputs) per 64 vectors and explodes for many-output nodes.
+/// O(2^n_live × Σ|fanout inputs|), independent of both the number of simulated
+/// vectors and 2^n_outputs (except for the final dense allocation) — counting
+/// output patterns over signal words would instead cost O(2^n_outputs) per 64
+/// vectors and explodes for many-output nodes.
 ///
-/// Pattern indexing is big-endian on both sides (fanin\[0\]/fanout\[0\] are the
-/// MSB), matching `compute_joint_counts` and `NodeResult`.
+/// `input_joint` spans only the signals the gate reads (see
+/// [`crate::circuit::fanin_joint_map`]), so `input_map` says which bit of the
+/// pattern each fanin position reads. A dead position is substituted with 0,
+/// which is exact precisely because no output reads it.
+///
+/// Pattern indexing is big-endian on both sides (`input_map.signals[0]` and
+/// fanout\[0\] are the MSB), matching `compute_joint_counts` and `NodeResult`.
 pub fn pushforward_output_joint(
     fanout: &[FanoutEntry],
-    n_inputs: usize,
+    input_map: &FaninJoint,
     input_joint: &[u64],
 ) -> Vec<u64> {
-    debug_assert_eq!(input_joint.len(), 1usize << n_inputs);
+    debug_assert_eq!(input_joint.len(), 1usize << input_map.len());
+    let n_signals = input_map.len();
+
     let mut out = vec![0u64; 1usize << fanout.len()];
     for (p, &c) in input_joint.iter().enumerate() {
         if c == 0 {
@@ -276,7 +285,7 @@ pub fn pushforward_output_joint(
         }
         let mut q = 0usize;
         for fo in fanout {
-            q = (q << 1) | usize::from(eval_fanout_pattern(fo, p, n_inputs));
+            q = (q << 1) | usize::from(eval_fanout_pattern(fo, p, &input_map.bit_of, n_signals));
         }
         out[q] += c;
     }
@@ -284,13 +293,23 @@ pub fn pushforward_output_joint(
 }
 
 /// Evaluate one fanout output on a single joint input pattern `p` (big-endian:
-/// fanin\[0\] is the MSB). Iterates `input_indices` positionally so repeated
-/// indices behave exactly like the word-level kernel (e.g. XOR(x, x) = 0).
-fn eval_fanout_pattern(fo: &FanoutEntry, p: usize, n_inputs: usize) -> bool {
+/// the first signal of the joint is the MSB). Iterates `input_indices`
+/// positionally so repeated indices behave exactly like the word-level kernel
+/// (e.g. XOR(x, x) = 0).
+fn eval_fanout_pattern(
+    fo: &FanoutEntry,
+    p: usize,
+    bit_of: &[Option<usize>],
+    n_signals: usize,
+) -> bool {
     let bit = |i: usize| {
         let idx = fo.input_indices[i];
-        debug_assert!(idx < n_inputs);
-        ((p >> (n_inputs - 1 - idx)) & 1 == 1) ^ fo.invert[i]
+        debug_assert!(idx < bit_of.len());
+        let value = match bit_of[idx] {
+            Some(b) => (p >> (n_signals - 1 - b)) & 1 == 1,
+            None => false,
+        };
+        value ^ fo.invert[i]
     };
     let n = fo.input_indices.len();
     match fo.op {
@@ -332,6 +351,7 @@ pub(crate) fn release_refcount(refcounts: &HashMap<u32, AtomicU32>, sig_id: u32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::circuit::fanin_joint_map;
 
     /// Deterministic xorshift so the differential tests are reproducible.
     struct Rng(u64);
@@ -550,14 +570,20 @@ mod tests {
                         output_tts.iter().map(|t| t.as_slice()).collect();
                     let want = compute_joint_counts(&output_refs, n_words, total_bits);
 
-                    // New path: pushforward from the joint input counts.
-                    let input_joint = compute_joint_counts(&sig_refs, n_words, total_bits);
-                    let got = pushforward_output_joint(&fanout, n_inputs, &input_joint);
+                    // New path: pushforward from the joint of the signals the
+                    // gate reads. Dropping an operand no output reads must not
+                    // move a single count.
+                    let fanin: Vec<(u32, u32)> = (0..n_inputs as u32).map(|i| (i, 0)).collect();
+                    let map = fanin_joint_map(&fanin, &fanout);
+                    let read_refs: Vec<&[u64]> =
+                        map.signals.iter().map(|&i| sig_refs[i]).collect();
+                    let input_joint = compute_joint_counts(&read_refs, n_words, total_bits);
+                    let got = pushforward_output_joint(&fanout, &map, &input_joint);
 
                     assert_eq!(
                         got, want,
-                        "pushforward mismatch n_inputs={} n_outputs={} total_bits={}",
-                        n_inputs, n_outputs, total_bits
+                        "pushforward mismatch n_inputs={} n_outputs={} read={:?} total_bits={}",
+                        n_inputs, n_outputs, map.signals, total_bits
                     );
                 }
             }

@@ -19,10 +19,20 @@ carries less entropy than its input distribution. For every node the simulator
 therefore stores two exact histograms, counted over the simulated input
 vectors:
 
-- `input_joint` — how many times each **joint pattern of the node's fanins**
-  occurred;
+- `input_joint` — how many times each **joint pattern of the signals the node
+  reads** occurred;
 - `output_joint` — how many times each **joint pattern of the node's outputs**
   occurred.
+
+"The signals the node reads" is narrower than the raw fanin list, and
+deliberately so: `H(X)` has to span the information the node actually takes in,
+or the node gets charged for erasing bits it never saw. Two fanins wired to the
+same signal are collapsed (`H(x, x) = H(x)`), and an operand no output reads is
+dropped — either no output lists it, or the ones that do cancel it out
+(`x & ~x`, `x | ~x`, `x ^ x`). Constant drivers are the case that matters in
+practice: `assign po = 1'b0` has no inputs, but the schema has no constant op,
+so the parser lowers it to `anchor & ~anchor`. Such a node reads nothing, giving
+`H(X) = H(Y) = 0` and zero energy.
 
 The metric reported per node is the entropy difference
 
@@ -400,7 +410,8 @@ response per line (flushed after every request):
   → {"ok":true,"bye":true}
 ```
 
-- `nodes` is included only when `per_gate` is true.
+- `nodes` is included only when `per_gate` is true; `n_inputs` is how many
+  signals the node reads (section 1), which can be fewer than its fanins.
 - Any error (parse, validation, memory guard, internal panic) is reported as
   `{"ok":false,"error":"..."}` without killing the server.
 - The Python wrapper (`circuitropy.iron_server.IronSimServer`,
@@ -462,8 +473,8 @@ let s = total_entropy(&results);
 
 `parse_circuit`, `simulate` and the memory guards return `Result` instead of
 exiting the process; `load_circuit`, `process_circuit`, `simulate_chunk`,
-`pushforward_output_joint`, `entropy`, `local_entropy` and `NodeResult` are
-also re-exported at the crate root.
+`pushforward_output_joint`, `entropy`, `local_entropy`, `fanin_joint_map` and
+`NodeResult` are also re-exported at the crate root.
 
 ## 9. Output formats
 

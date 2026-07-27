@@ -99,6 +99,10 @@ Returns the local entropic energy of a gate in bits:
 H(input_joint) - H(output_joint)
 ```
 
+`input_joint` spans the distinct signals the gate's outputs actually read, so
+`n_inputs` is that count and not `len(fanin)` — see
+[Shannon Entropy](../guides/entropy.md#what-counts-as-a-gate-input).
+
 This method requires saved partials from a previous
 `update_entropy(chunks=N, save_entropy=True)` call on the same object. It does
 not run a new simulation or generate partials automatically.

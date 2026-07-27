@@ -113,7 +113,7 @@ pub fn input_histogram_bytes(circuit: &Circuit) -> u128 {
     circuit
         .gates
         .values()
-        .map(|g| (1u128 << g.fanin.len()) * 8)
+        .map(|g| (1u128 << g.input_map.len()) * 8)
         .sum()
 }
 
@@ -222,7 +222,7 @@ pub fn simulate_chunk(
     // once here from the merged input histogram.
     results.par_iter_mut().for_each(|r| {
         let g = &circuit.gates[&r.gate_id];
-        r.output_joint = pushforward_output_joint(&g.fanout, r.n_inputs, &r.input_joint);
+        r.output_joint = pushforward_output_joint(&g.fanout, &g.input_map, &r.input_joint);
     });
 
     results
@@ -305,11 +305,16 @@ fn simulate_block(
                 })
                 .collect();
 
-            let input_joint = compute_joint_counts(&fanin_sigs, n_words, count);
+            // Only the signals the outputs actually read enter the joint: a
+            // fanin the gate never reads is not information it takes in
+            // (see fanin_joint_map).
+            let input_refs: Vec<&[u64]> =
+                g.input_map.signals.iter().map(|&i| fanin_sigs[i]).collect();
+            let input_joint = compute_joint_counts(&input_refs, n_words, count);
 
             results.push(NodeResult {
                 gate_id: g.id,
-                n_inputs: fanin_sigs.len(),
+                n_inputs: g.input_map.len(),
                 n_outputs: output_tts.len(),
                 total: count,
                 input_joint,
@@ -338,31 +343,42 @@ fn simulate_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circuit::{FanoutEntry, Gate, Op};
+    use crate::circuit::{fanin_joint_map, FanoutEntry, Gate, Op};
     use std::collections::BTreeMap;
+
+    fn gate(id: u32, fanin: Vec<(u32, u32)>, fanout: Vec<FanoutEntry>, support: Vec<u32>) -> Gate {
+        let input_map = fanin_joint_map(&fanin, &fanout);
+        Gate {
+            id,
+            fanin,
+            fanout,
+            support,
+            input_map,
+        }
+    }
 
     /// PIs 1,2 → gate 3 = AND(1,2) at level 1 → gate 4 = wire(3) at level 2.
     fn and_wire_circuit() -> Circuit {
-        let gate3 = Gate {
-            id: 3,
-            fanin: vec![(1, 0), (2, 0)],
-            fanout: vec![FanoutEntry {
+        let gate3 = gate(
+            3,
+            vec![(1, 0), (2, 0)],
+            vec![FanoutEntry {
                 input_indices: vec![0, 1],
                 invert: vec![false, false],
                 op: Op::And,
             }],
-            support: vec![1, 2],
-        };
-        let gate4 = Gate {
-            id: 4,
-            fanin: vec![(3, 0)],
-            fanout: vec![FanoutEntry {
+            vec![1, 2],
+        );
+        let gate4 = gate(
+            4,
+            vec![(3, 0)],
+            vec![FanoutEntry {
                 input_indices: vec![0],
                 invert: vec![false],
                 op: Op::Wire,
             }],
-            support: vec![1, 2],
-        };
+            vec![1, 2],
+        );
 
         let mut gates = HashMap::new();
         gates.insert(3, gate3);
@@ -417,10 +433,10 @@ mod tests {
         // Node 3 over PIs 1 (MSB), 2: outputs [AND, wire(PI1), NOT PI2].
         // Truth table rows (PI1, PI2): 00, 01, 10, 11 →
         //   output patterns (AND, PI1, !PI2): 001, 000, 011, 110 → q = 1, 0, 3, 6.
-        let gate3 = Gate {
-            id: 3,
-            fanin: vec![(1, 0), (2, 0)],
-            fanout: vec![
+        let gate3 = gate(
+            3,
+            vec![(1, 0), (2, 0)],
+            vec![
                 FanoutEntry {
                     input_indices: vec![0, 1],
                     invert: vec![false, false],
@@ -437,8 +453,8 @@ mod tests {
                     op: Op::Wire,
                 },
             ],
-            support: vec![1, 2],
-        };
+            vec![1, 2],
+        );
         let mut gates = HashMap::new();
         gates.insert(3, gate3);
         let mut levels = BTreeMap::new();

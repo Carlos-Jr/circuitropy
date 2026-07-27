@@ -89,6 +89,150 @@ pub struct Gate {
     pub fanin: Vec<(u32, u32)>,
     pub fanout: Vec<FanoutEntry>,
     pub support: Vec<u32>,
+    /// How the fanin maps onto the gate's input joint. See [`fanin_joint_map`].
+    pub input_map: FaninJoint,
+}
+
+/// Which signals a gate's input joint distribution is built from.
+#[derive(Clone, Debug, Default)]
+pub struct FaninJoint {
+    /// Fanin positions the joint spans: one per distinct signal the outputs
+    /// really read, ascending. Position `signals[b]` is bit `b` of the pattern.
+    pub signals: Vec<usize>,
+    /// Bit each fanin position reads in the joint pattern, `None` when the
+    /// outputs never read that position.
+    pub bit_of: Vec<Option<usize>>,
+}
+
+impl FaninJoint {
+    pub fn len(&self) -> usize {
+        self.signals.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.signals.is_empty()
+    }
+}
+
+/// Reduce a gate's fanin to the distinct signals its outputs actually read.
+///
+/// The input joint must span exactly the information the gate takes in, since
+/// its energy is `H(inputs) - H(outputs)`: anything else in the joint is a bit
+/// the gate gets charged for erasing without ever having read it. Two things
+/// are dropped here.
+///
+/// *Duplicates*: two fanin positions wired to the same signal carry one bit
+/// between them, so only the first is kept — `H(x, x) = H(x)`.
+///
+/// *Dead operands*: a signal the outputs ignore. Either no output lists it, or
+/// the outputs that do cancel it out — `x & ~x`, `x | ~x`, `x ^ x`. This is
+/// what makes constant drivers free: `assign po = 1'b0` has no inputs in the
+/// netlist, but the schema has no constant op, so the parser lowers it to
+/// `anchor & ~anchor`. Every operand is then dead, the joint is empty, and the
+/// gate reports `H(in) = H(out) = 0`.
+///
+/// Exact for `-`, `&`, `|` and `^`. Majority is analyzed as the threshold
+/// function it is — an operand is dead when its net weight (positives minus
+/// negatives) is zero, or when the threshold is out of reach either way — which
+/// is exact unless the same signal repeats with the same polarity, where one
+/// weight can dominate the threshold on its own. That case keeps the operand,
+/// i.e. it falls back to the plain `H(inputs)` rather than guessing.
+pub fn fanin_joint_map(fanin: &[(u32, u32)], fanout: &[FanoutEntry]) -> FaninJoint {
+    // Fanin position → position of the first fanin carrying the same signal.
+    let mut signal_of: Vec<usize> = (0..fanin.len()).collect();
+    for i in 0..fanin.len() {
+        signal_of[i] = (0..=i).find(|&j| fanin[j] == fanin[i]).unwrap();
+    }
+
+    let mut live = vec![false; fanin.len()];
+    for fo in fanout {
+        // Reason over signals, not positions: `x ^ x` cancels whether the
+        // repetition comes from the fanout indices or from two fanin slots.
+        let operands: Vec<usize> = fo
+            .input_indices
+            .iter()
+            .map(|&idx| signal_of[idx])
+            .collect();
+        mark_live_signals(fo, &operands, &mut live);
+    }
+
+    let signals: Vec<usize> = (0..fanin.len()).filter(|&i| live[i]).collect();
+    let mut bit_of = vec![None; fanin.len()];
+    for (bit, &pos) in signals.iter().enumerate() {
+        bit_of[pos] = Some(bit);
+    }
+    for i in 0..fanin.len() {
+        bit_of[i] = bit_of[signal_of[i]];
+    }
+
+    FaninJoint { signals, bit_of }
+}
+
+/// Mark the signals one fanout output reads. `operands[k]` is the signal behind
+/// literal `k`, already collapsed across duplicate fanin positions.
+fn mark_live_signals(fo: &FanoutEntry, operands: &[usize], live: &mut [bool]) {
+    let width = live.len();
+    match fo.op {
+        Op::Wire => live[operands[0]] = true,
+        Op::And | Op::Or => {
+            // Both polarities of one signal pin the output (`x & ~x` = 0,
+            // `x | ~x` = 1), so the output stops reading anything at all.
+            let mut seen_true = vec![false; width];
+            let mut seen_false = vec![false; width];
+            for (k, &sig) in operands.iter().enumerate() {
+                if fo.invert[k] {
+                    seen_false[sig] = true;
+                } else {
+                    seen_true[sig] = true;
+                }
+            }
+            if (0..width).any(|i| seen_true[i] && seen_false[i]) {
+                return;
+            }
+            for &sig in operands {
+                live[sig] = true;
+            }
+        }
+        Op::Xor => {
+            // Repeated operands cancel in pairs whatever their polarity, since
+            // (x^a) ^ (x^b) = a^b; only an odd count reaches the output.
+            let mut occurrences = vec![0usize; width];
+            for &sig in operands {
+                occurrences[sig] += 1;
+            }
+            for (sig, &count) in occurrences.iter().enumerate() {
+                if count % 2 == 1 {
+                    live[sig] = true;
+                }
+            }
+        }
+        Op::Majority => {
+            // Output is `sum(literals) >= threshold`. A negated operand
+            // contributes `1 - x`, so it splits into a constant 1 and a weight
+            // of -1: a signal's own influence is its net weight.
+            let threshold = (operands.len() / 2 + 1) as i64;
+            let mut weight = vec![0i64; width];
+            let mut base = 0i64;
+            for (k, &sig) in operands.iter().enumerate() {
+                if fo.invert[k] {
+                    weight[sig] -= 1;
+                    base += 1;
+                } else {
+                    weight[sig] += 1;
+                }
+            }
+            let lowest: i64 = base + weight.iter().map(|&w| w.min(0)).sum::<i64>();
+            let highest: i64 = base + weight.iter().map(|&w| w.max(0)).sum::<i64>();
+            if lowest >= threshold || highest < threshold {
+                return;
+            }
+            for (sig, &w) in weight.iter().enumerate() {
+                if w != 0 {
+                    live[sig] = true;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -249,6 +393,7 @@ pub fn parse_circuit(data: &str) -> Result<(Circuit, u64), String> {
             );
         }
 
+        let input_map = fanin_joint_map(&fanin, &fanout);
         let previous = gates.insert(
             n.id,
             Gate {
@@ -256,6 +401,7 @@ pub fn parse_circuit(data: &str) -> Result<(Circuit, u64), String> {
                 fanin,
                 fanout,
                 support: sup,
+                input_map,
             },
         );
         ensure!(previous.is_none(), "Duplicate node id {}", n.id);
@@ -516,6 +662,144 @@ mod tests {
         let node = r#"{"id":10,"fanin":[[1,0],[2,0]],"fanout":[{"input":[0,1],"invert":[0,0],"op":"&"}],"level":0,"suport":[1,2]}"#;
         let err = parse_err(&circuit_json(node));
         assert!(err.contains("gate levels start at 1"), "got: {}", err);
+    }
+
+    fn fanout_entry(op: &str, literals: &[(usize, bool)]) -> FanoutEntry {
+        FanoutEntry {
+            input_indices: literals.iter().map(|&(i, _)| i).collect(),
+            invert: literals.iter().map(|&(_, inv)| inv).collect(),
+            op: Op::parse(op).unwrap(),
+        }
+    }
+
+    /// Brute-force reference: fanin `i` is read when some assignment of the
+    /// other fanins makes flipping `i` change at least one output.
+    fn ref_read_fanin(fanout: &[FanoutEntry], n_fanin: usize) -> Vec<usize> {
+        let eval = |fo: &FanoutEntry, assignment: usize| -> bool {
+            let bit = |k: usize| ((assignment >> fo.input_indices[k]) & 1 == 1) ^ fo.invert[k];
+            let n = fo.input_indices.len();
+            match fo.op {
+                Op::Wire => bit(0),
+                Op::And => (0..n).all(bit),
+                Op::Or => (0..n).any(bit),
+                Op::Xor => (0..n).filter(|&k| bit(k)).count() % 2 == 1,
+                Op::Majority => (0..n).filter(|&k| bit(k)).count() >= n / 2 + 1,
+            }
+        };
+        (0..n_fanin)
+            .filter(|&i| {
+                (0..1usize << n_fanin).any(|a| {
+                    fanout
+                        .iter()
+                        .any(|fo| eval(fo, a) != eval(fo, a ^ (1 << i)))
+                })
+            })
+            .collect()
+    }
+
+    fn distinct_fanin(n: usize) -> Vec<(u32, u32)> {
+        (0..n as u32).map(|i| (i + 100, 0)).collect()
+    }
+
+    fn read_signals(fanout: &[FanoutEntry], n_fanin: usize) -> Vec<usize> {
+        fanin_joint_map(&distinct_fanin(n_fanin), fanout).signals
+    }
+
+    #[test]
+    fn joint_map_drops_operands_no_output_reads() {
+        // `x & ~x` and `x | ~x` are pinned: the operand is never read. This is
+        // how `assign po = 1'b0` / `1'b1` reach the simulator.
+        assert!(read_signals(&[fanout_entry("&", &[(0, false), (0, true)])], 1).is_empty());
+        assert!(read_signals(&[fanout_entry("|", &[(0, false), (0, true)])], 1).is_empty());
+        // XOR cancels in pairs whatever the polarity.
+        assert!(read_signals(&[fanout_entry("^", &[(0, false), (0, false)])], 1).is_empty());
+        assert!(read_signals(&[fanout_entry("^", &[(0, false), (0, true)])], 1).is_empty());
+        // A fanin no output lists is dropped too.
+        assert_eq!(read_signals(&[fanout_entry("-", &[(0, false)])], 2), vec![0]);
+        // Ordinary gates keep every operand.
+        assert_eq!(
+            read_signals(&[fanout_entry("&", &[(0, false), (1, true)])], 2),
+            vec![0, 1]
+        );
+        assert_eq!(
+            read_signals(&[fanout_entry("M", &[(0, false), (1, false), (2, true)])], 3),
+            vec![0, 1, 2]
+        );
+        // One reading output is enough to keep an operand the others ignore.
+        assert_eq!(
+            read_signals(
+                &[
+                    fanout_entry("&", &[(0, false), (0, true)]),
+                    fanout_entry("-", &[(1, false)]),
+                ],
+                2
+            ),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn joint_map_collapses_fanins_wired_to_the_same_signal() {
+        // Two fanin slots, one wire: they carry one bit, and XOR cancels it.
+        let same = vec![(7u32, 0u32), (7, 0)];
+        let xor = [fanout_entry("^", &[(0, false), (1, false)])];
+        let map = fanin_joint_map(&same, &xor);
+        assert!(map.signals.is_empty());
+        assert_eq!(map.bit_of, vec![None, None]);
+
+        // AND over the same signal is a buffer: one bit in, one bit out.
+        let and = [fanout_entry("&", &[(0, false), (1, false)])];
+        let map = fanin_joint_map(&same, &and);
+        assert_eq!(map.signals, vec![0]);
+        assert_eq!(map.bit_of, vec![Some(0), Some(0)]);
+
+        // ... and with opposite polarities it is pinned to 0.
+        let and_not = [fanout_entry("&", &[(0, false), (1, true)])];
+        assert!(fanin_joint_map(&same, &and_not).signals.is_empty());
+    }
+
+    #[test]
+    fn joint_map_matches_brute_force_over_small_fanouts() {
+        // Every op, every polarity and every (repeated) operand choice on up to
+        // 3 fanins, checked against explicit functional dependence.
+        let ops = ["&", "|", "^", "-", "M"];
+        for n_fanin in 1..=3usize {
+            for op in ops {
+                let arities: &[usize] = match op {
+                    "-" => &[1],
+                    "M" => &[1, 3],
+                    _ => &[1, 2, 3],
+                };
+                for &k in arities {
+                    for code in 0..(2 * n_fanin as u32).pow(k as u32) {
+                        let mut rest = code;
+                        let literals: Vec<(usize, bool)> = (0..k)
+                            .map(|_| {
+                                let slot = rest % (2 * n_fanin as u32);
+                                rest /= 2 * n_fanin as u32;
+                                (slot as usize / 2, slot % 2 == 1)
+                            })
+                            .collect();
+                        let fanout = [fanout_entry(op, &literals)];
+                        let got = read_signals(&fanout, n_fanin);
+                        let want = ref_read_fanin(&fanout, n_fanin);
+                        // Majority may over-report when one operand repeats
+                        // with the same polarity; it never under-reports.
+                        if op == "M" {
+                            assert!(
+                                want.iter().all(|i| got.contains(i)),
+                                "majority dropped an operand it reads: {:?} got {:?} want {:?}",
+                                literals,
+                                got,
+                                want
+                            );
+                        } else {
+                            assert_eq!(got, want, "op={} literals={:?}", op, literals);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

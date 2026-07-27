@@ -243,18 +243,25 @@ pub fn process_circuit(circuit: &Circuit) -> Vec<NodeResult> {
                     })
                     .collect();
 
-                // Compute input joint distribution.
-                let input_refs: Vec<&[u64]> = fanin_tts.iter().map(|t| &t[..]).collect();
+                // Compute the input joint over the signals the outputs actually
+                // read; a fanin the gate never reads is not information it
+                // takes in, so it must not inflate H(inputs).
+                let input_refs: Vec<&[u64]> = g
+                    .input_map
+                    .signals
+                    .iter()
+                    .map(|&i| &fanin_tts[i][..])
+                    .collect();
                 let input_joint = compute_joint_counts(&input_refs, nw, total);
 
                 // Output joint distribution: deterministic pushforward of the
                 // input distribution, never counted over the output words.
                 let output_joint =
-                    pushforward_output_joint(&g.fanout, fanin_tts.len(), &input_joint);
+                    pushforward_output_joint(&g.fanout, &g.input_map, &input_joint);
 
                 let result = NodeResult {
                     gate_id: g.id,
-                    n_inputs: fanin_tts.len(),
+                    n_inputs: g.input_map.len(),
                     n_outputs: output_tts.len(),
                     total,
                     input_joint,

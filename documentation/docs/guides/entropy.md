@@ -14,6 +14,20 @@ principle, `kT ln 2` per bit erased.
 
 The result is also stored in `tb.entropy`.
 
+## What counts as a gate input
+
+`H(inputs)` spans the distinct signals the gate's outputs actually read, not the
+raw fanin list. Two fanins wired to the same signal carry one bit between them
+(`H(x, x) = H(x)`), and an operand no output reads carries none at all — either
+because no output lists it, or because the ones that do cancel it (`x & ~x`,
+`x | ~x`, `x ^ x`).
+
+This is what keeps constant drivers free. `assign po = 1'b0` has no inputs, but
+the circuit schema has no constant op, so the parser lowers it to
+`anchor & ~anchor` over an arbitrary existing signal. That gate reads nothing,
+so it reports `H(in) = H(out) = 0` and adds no energy. Charging it the entropy
+of the anchor would add a spurious bit per constant output.
+
 ```python
 from circuitropy import Circuitropy
 

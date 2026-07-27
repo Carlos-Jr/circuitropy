@@ -36,6 +36,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Circuitropy.write_json()` now writes versioned schema documents (the flat
   envelope keeps the bundled Rust binaries compatible with the same files).
 
+### Fixed
+- Entropy no longer gains a spurious bit per constant output. `assign po = 1'b0`
+  (or `1'b1`) has no inputs, but the circuit schema has no constant op, so the
+  parser lowers it to `anchor & ~anchor` over an arbitrary signal; the simulator
+  took that anchor at face value and charged the gate `H(anchor) - H(0) = 1`
+  bit. `H(inputs)` now spans only the distinct signals a gate's outputs actually
+  read, so constant drivers report zero energy in every mode (full, chunk, saved
+  partials, incremental). The same rule drops operands that cancel (`x ^ x`,
+  `x | ~x`), fanins no output lists, and duplicate fanins wired to one signal.
+  Circuits without such gates are unaffected, bit for bit. As a consequence
+  `n_inputs` (per-gate reports, `energy_in`, `gate_energies`) is the number of
+  signals read, which can be smaller than the gate's fanin count.
+
 ### Removed
 - Root scripts `run_tests.py` (replaced by `circuitropy batch`) and
   `generate_overviews.py` (replaced by `circuitropy analyze <file> -o <file>.json`).

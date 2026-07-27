@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde_json::json;
 
-use crate::circuit::{Circuit, FanoutEntry, Gate, Op, MAX_GATE_ARITY};
+use crate::circuit::{fanin_joint_map, Circuit, FaninJoint, FanoutEntry, Gate, Op, MAX_GATE_ARITY};
 use crate::sim::chunk::{effective_block_size, simulate_chunk};
 use crate::sim::shared::{
     eval_output_words, compute_joint_counts, gen_pi_word, last_word_mask_from_total, num_words,
@@ -31,6 +31,8 @@ macro_rules! ensure {
 struct IncNode {
     fanin: Vec<(u32, u32)>,
     fanout: Vec<FanoutEntry>,
+    /// Which signals `input_joint` spans; see `fanin_joint_map`.
+    input_map: FaninJoint,
     /// Global truth table (over all PIs) per output.
     output_tts: Vec<Vec<u64>>,
     input_joint: Vec<u64>,
@@ -156,7 +158,7 @@ impl IncrementalCircuit {
         ensure!(!self.nodes.contains_key(&id), "Node {} already exists; use replace_gate", id);
         self.validate_gate_def(id, &fanin, &fanout)?;
 
-        let (output_tts, input_joint, output_joint, energy) =
+        let (input_map, output_tts, input_joint, output_joint, energy) =
             self.compute_gate_data(&fanin, &fanout);
         for &(src, _) in &fanin {
             if self.nodes.contains_key(&src) {
@@ -169,6 +171,7 @@ impl IncrementalCircuit {
             IncNode {
                 fanin,
                 fanout,
+                input_map,
                 output_tts,
                 input_joint,
                 output_joint,
@@ -301,7 +304,7 @@ impl IncrementalCircuit {
     pub fn node_result(&self, id: u32) -> Option<NodeResult> {
         self.nodes.get(&id).map(|n| NodeResult {
             gate_id: id,
-            n_inputs: n.fanin.len(),
+            n_inputs: n.input_map.len(),
             n_outputs: n.fanout.len(),
             total: self.total_bits,
             input_joint: n.input_joint.clone(),
@@ -496,7 +499,7 @@ impl IncrementalCircuit {
         &self,
         fanin: &[(u32, u32)],
         fanout: &[FanoutEntry],
-    ) -> (Vec<Vec<u64>>, Vec<u64>, Vec<u64>, f64) {
+    ) -> (FaninJoint, Vec<Vec<u64>>, Vec<u64>, Vec<u64>, f64) {
         let fanin_tts: Vec<&[u64]> = fanin
             .iter()
             .map(|&(src, out_idx)| self.signal_tt(src, out_idx))
@@ -513,10 +516,15 @@ impl IncrementalCircuit {
                 eval_output_words(&inputs, fo.op, self.total_bits)
             })
             .collect();
-        let input_joint = compute_joint_counts(&fanin_tts, self.n_words, self.total_bits);
-        let output_joint = pushforward_output_joint(fanout, fanin.len(), &input_joint);
+        // Only the signals the outputs actually read enter the joint (see
+        // fanin_joint_map); a fanin that never reaches an output would
+        // otherwise charge the gate for erased bits it never took in.
+        let input_map = fanin_joint_map(fanin, fanout);
+        let read_tts: Vec<&[u64]> = input_map.signals.iter().map(|&i| fanin_tts[i]).collect();
+        let input_joint = compute_joint_counts(&read_tts, self.n_words, self.total_bits);
+        let output_joint = pushforward_output_joint(fanout, &input_map, &input_joint);
         let energy = entropy(&input_joint) - entropy(&output_joint);
-        (output_tts, input_joint, output_joint, energy)
+        (input_map, output_tts, input_joint, output_joint, energy)
     }
 
     /// BFS over consumer edges, including the starting node.
@@ -561,9 +569,10 @@ impl IncrementalCircuit {
         while let Some(id) = ready.pop_front() {
             let fanin = self.nodes[&id].fanin.clone();
             let fanout = self.nodes[&id].fanout.clone();
-            let (output_tts, input_joint, output_joint, energy) =
+            let (input_map, output_tts, input_joint, output_joint, energy) =
                 self.compute_gate_data(&fanin, &fanout);
             let node = self.nodes.get_mut(&id).unwrap();
+            node.input_map = input_map;
             node.output_tts = output_tts;
             node.input_joint = input_joint;
             node.output_joint = output_joint;
@@ -692,6 +701,7 @@ impl IncrementalCircuit {
                         fanin: n.fanin.clone(),
                         fanout: n.fanout.clone(),
                         support: Vec::new(), // chunk mode never reads it
+                        input_map: n.input_map.clone(),
                     },
                 )
             })

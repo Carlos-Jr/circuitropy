@@ -15,7 +15,10 @@ pub mod stats;
 // Public library surface: parse a circuit from JSON text, simulate it in any
 // mode without touching disk, and turn joint counts into entropies.
 pub use api::{max_support_len, simulate, SimMode, SimOptions, AUTO_FULL_MAX_SUPPORT};
-pub use circuit::{load_circuit, parse_circuit, Circuit, FanoutEntry, Gate, Op, MAX_GATE_ARITY};
+pub use circuit::{
+    fanin_joint_map, load_circuit, parse_circuit, Circuit, FaninJoint, FanoutEntry, Gate, Op,
+    MAX_GATE_ARITY,
+};
 pub use incremental::{EditReport, IncrementalCircuit, MAX_INCREMENTAL_PIS};
 pub use sim::chunk::simulate_chunk;
 pub use sim::full::process_circuit;

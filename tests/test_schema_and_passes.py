@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from circuitropy import (
+    Circuitropy,
     Pipeline,
     SchemaError,
-    Circuitropy,
     schema,
 )
 from circuitropy.cli import main as cli_main
