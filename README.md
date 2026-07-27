@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="logo.svg" alt="Circuitropy logo" width="100%">
+  <img src="logo.svg" alt="Circuitropy logo" width="60%">
 </p>
 
 **Circuitropy** is a Python library for inspecting combinational digital circuits
