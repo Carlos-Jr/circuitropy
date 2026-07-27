@@ -1,10 +1,8 @@
-# Circuitropy
-
 <p align="center">
   <img src="logo.svg" alt="Circuitropy logo" width="100%">
 </p>
 
-Circuitropy is a Python library for inspecting combinational digital circuits
+**Circuitropy** is a Python library for inspecting combinational digital circuits
 from Verilog netlists, transforming them as editable DAGs, and estimating their
 information loss through Shannon entropy.
 
