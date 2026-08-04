@@ -47,7 +47,7 @@ struct FanoutSpec {
 ///
 ///   {"cmd":"ping"}
 ///     → {"ok":true,"pong":true,"version":"..."}
-///   {"cmd":"sim","circuit":{...overview...},"mode":"auto|full|chunk",
+///   {"cmd":"sim","circuit":{...overview...},"mode":"auto|full|chunk|gpu",
 ///    "start":u64?,"count":u64?,"block_size":u64?,"per_gate":bool?,
 ///    "force_memory":bool?}
 ///     → {"ok":true,"total_entropy":f64,"n_nodes":n,

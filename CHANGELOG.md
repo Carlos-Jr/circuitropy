@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- GPU simulation backend in `iron_circuit_sim`, built on wgpu so the same code
+  runs on Vulkan, Metal, DX12 and GL (AMD, NVIDIA, Intel, Apple). One GPU
+  invocation owns one 32-vector word and runs the whole circuit for it, since
+  the bit-parallel kernel makes words independent. Reachable as
+  `circuit_sim --mode gpu`, `{"cmd":"sim","mode":"gpu"}` on the JSONL server,
+  `Circuitropy.update_entropy(gpu=True)`, and `SimMode::Gpu` /
+  `GpuSimulator` from Rust. Counts are bit-identical to the CPU backends; the
+  test suite asserts that on random circuits, unaligned ranges and multi-tile
+  sweeps. Measured 9× (24 PIs, 5416 gates) to 16× (30 PIs, 6000 gates, 2^26
+  vectors) against 16 CPU threads.
+- Automatic GPU discovery: `circuit_sim devices` lists reachable adapters with
+  backend, driver, buffer limits and free memory (DRM sysfs, `nvidia-smi` or
+  host RAM depending on the device), ranking discrete GPUs first. Overridable
+  with `CIRCUIT_SIM_GPU_DEVICE` and `CIRCUIT_SIM_GPU_TILE`. The GPU backend is
+  the default `gpu` cargo feature; `--no-default-features` (or
+  `./fast_start.sh --no-gpu`) builds without the wgpu dependency tree.
+- `scripts/bench_gpu.py`: runs the same sweep in several modes, compares the
+  state-count reports byte for byte and prints a timing table.
 - Installed CLI `circuitropy` with subcommands `analyze`, `compare`, `optimize`,
   `batch`, `visualize` and `doctor` (`circuitropy doctor` diagnoses Python,
   Rust backends, optional tools and runs a minimal end-to-end circuit).

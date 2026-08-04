@@ -143,6 +143,12 @@ class IronSimServer:
         ``per_gate=True`` it also carries ``nodes`` with per-gate entropies
         and energies. ``mode="auto"`` runs full when max support ≤ 25 and a
         whole-table chunk sweep otherwise.
+
+        ``mode="gpu"`` runs the same whole-table sweep on the video card
+        through wgpu, producing bit-identical counts. It pays a fixed
+        device-open cost of roughly 100 ms, so it only pays off from a few
+        hundred thousand vectors up, and it errors out if no adapter is
+        available instead of silently falling back.
         """
         payload = {"cmd": "sim", "circuit": overview, "mode": mode, "per_gate": per_gate}
         if start is not None:

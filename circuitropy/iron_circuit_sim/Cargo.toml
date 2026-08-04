@@ -8,6 +8,24 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1.10"
 lz4_flex = "0.11"
+# GPU backend (feature `gpu`, enabled by default). wgpu picks Vulkan, Metal,
+# DX12 or GL at runtime, so the same code runs on AMD, NVIDIA, Intel and Apple.
+wgpu = { version = "30", optional = true, default-features = false, features = [
+    "std",
+    "wgsl",
+    "vulkan",
+    "metal",
+    "dx12",
+    "gles",
+    "webgpu",
+] }
+pollster = { version = "0.4", optional = true }
+
+[features]
+default = ["gpu"]
+# Build without it (`cargo build --release --no-default-features`) to skip the
+# wgpu dependency tree entirely; `--mode gpu` then reports it is unavailable.
+gpu = ["dep:wgpu", "dep:pollster"]
 
 [profile.release]
 opt-level = 3

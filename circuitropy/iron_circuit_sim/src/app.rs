@@ -18,6 +18,7 @@ use crate::stats::total_entropy;
 enum ExecutionPlan {
     Full,
     Chunk { start: u64, count: u64, block: u64 },
+    Gpu { start: u64, count: u64 },
 }
 
 pub fn run(command: Command) {
@@ -26,7 +27,29 @@ pub fn run(command: Command) {
         Command::Merge(args) => run_merge(args),
         Command::Energy(args) => run_energy(args),
         Command::Serve => crate::server::run_server(),
+        Command::Devices => run_devices(),
     }
+}
+
+fn run_devices() {
+    #[cfg(feature = "gpu")]
+    {
+        let found = crate::sim::gpu::devices();
+        if found.is_empty() {
+            println!("No GPU adapter found.");
+            return;
+        }
+        println!("GPU adapters (best candidate first):");
+        for (i, info) in found.iter().enumerate() {
+            println!("  [{}] {}", i, info);
+        }
+        println!(
+            "\nSet {}=<substring of the name> to pin the adapter used by --mode gpu.",
+            crate::sim::gpu::device::DEVICE_ENV
+        );
+    }
+    #[cfg(not(feature = "gpu"))]
+    println!("This build has no GPU backend (compiled without the `gpu` feature).");
 }
 
 fn run_sim(args: SimArgs) {
@@ -101,6 +124,44 @@ fn run_sim(args: SimArgs) {
 
             eprintln!(
                 "Chunk compute done in {:.3}ms",
+                elapsed_compute.as_secs_f64() * 1000.0
+            );
+            results
+        }
+        ExecutionPlan::Gpu { start, count } => {
+            eprintln!(
+                "GPU simulation over the entire circuit: start={}, count={} vectors ...",
+                start, count
+            );
+
+            let results = api::simulate(
+                &circuit,
+                &SimOptions {
+                    mode: SimMode::Gpu,
+                    start: Some(start),
+                    count: Some(count),
+                    block_size: None,
+                    enforce_memory: true,
+                },
+            )
+            .unwrap_or_else(|e| exit_with_cli_error(&e));
+            let elapsed_compute = t0.elapsed();
+
+            if let Some(ref bin_path) = args.binary_out {
+                eprintln!("Writing binary partial to {} ...", bin_path);
+                write_partial_bin(
+                    bin_path,
+                    circuit_hash,
+                    circuit.pis.len() as u32,
+                    start,
+                    count,
+                    &results,
+                )
+                .expect("Failed to write binary partial");
+            }
+
+            eprintln!(
+                "GPU compute done in {:.3}ms",
                 elapsed_compute.as_secs_f64() * 1000.0
             );
             results
@@ -215,10 +276,21 @@ fn resolve_execution_plan(args: &SimArgs, circuit: &Circuit, max_support: usize)
             ExecutionPlan::Full
         }
         SimulationMode::Chunk => resolve_chunk_plan(args, circuit),
+        SimulationMode::Gpu => {
+            if args.block_size.is_some() {
+                exit_with_cli_error(
+                    "--block-size only works with CPU chunk simulation; the GPU sizes its tiles from the memory the device reports",
+                );
+            }
+            let (start, count) = resolve_sweep_range(args, circuit);
+            ExecutionPlan::Gpu { start, count }
+        }
     }
 }
 
-fn resolve_chunk_plan(args: &SimArgs, circuit: &Circuit) -> ExecutionPlan {
+/// The `[start, start + count)` window a sweep covers, defaulting to the whole
+/// truth table. Shared by the CPU chunk plan and the GPU plan.
+fn resolve_sweep_range(args: &SimArgs, circuit: &Circuit) -> (u64, u64) {
     let start = args.start.unwrap_or(0);
     let count = match args.count {
         Some(c) => c,
@@ -233,6 +305,12 @@ fn resolve_chunk_plan(args: &SimArgs, circuit: &Circuit) -> ExecutionPlan {
     if let Some(message) = chunk_range_error(circuit.pis.len(), start, count) {
         exit_with_cli_error(&message);
     }
+
+    (start, count)
+}
+
+fn resolve_chunk_plan(args: &SimArgs, circuit: &Circuit) -> ExecutionPlan {
+    let (start, count) = resolve_sweep_range(args, circuit);
 
     if args.block_size == Some(0) {
         exit_with_cli_error("--block-size must be greater than zero");

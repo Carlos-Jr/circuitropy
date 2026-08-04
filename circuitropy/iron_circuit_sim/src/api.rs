@@ -19,6 +19,8 @@ pub enum SimMode {
     Auto,
     Full,
     Chunk,
+    /// Same sweep as `Chunk`, executed on the GPU through wgpu.
+    Gpu,
 }
 
 impl SimMode {
@@ -27,8 +29,9 @@ impl SimMode {
             "auto" => Ok(Self::Auto),
             "full" => Ok(Self::Full),
             "chunk" => Ok(Self::Chunk),
+            "gpu" => Ok(Self::Gpu),
             other => Err(format!(
-                "Invalid mode: {} (expected auto, full, or chunk)",
+                "Invalid mode: {} (expected auto, full, chunk, or gpu)",
                 other
             )),
         }
@@ -75,6 +78,7 @@ pub fn simulate(circuit: &Circuit, opts: &SimOptions) -> Result<Vec<NodeResult>,
             simulate_full_checked(circuit, max_support, opts.enforce_memory)
         }
         SimMode::Chunk => simulate_chunk_checked(circuit, opts),
+        SimMode::Gpu => simulate_gpu_checked(circuit, opts),
         SimMode::Auto => {
             if opts.start.is_some() || opts.count.is_some() {
                 simulate_chunk_checked(circuit, opts)
@@ -97,7 +101,9 @@ fn simulate_full_checked(
     Ok(process_circuit(circuit))
 }
 
-fn simulate_chunk_checked(circuit: &Circuit, opts: &SimOptions) -> Result<Vec<NodeResult>, String> {
+/// Resolve and validate the truth-table range a sweep should cover. Shared by
+/// the CPU chunk backend and the GPU backend, which enumerate the same vectors.
+fn resolve_range(circuit: &Circuit, opts: &SimOptions) -> Result<(u64, u64), String> {
     let start = opts.start.unwrap_or(0);
     let count = match opts.count {
         Some(0) => return Err(String::from("count must be greater than zero")),
@@ -107,6 +113,34 @@ fn simulate_chunk_checked(circuit: &Circuit, opts: &SimOptions) -> Result<Vec<No
     if let Some(message) = chunk_range_error(circuit.pis.len(), start, count) {
         return Err(message);
     }
+    Ok((start, count))
+}
+
+/// Run the sweep on the GPU. The device sizes its own tiles from the memory it
+/// reports, so the host-side memory guard does not apply; `block_size` is a
+/// CPU-only knob and is rejected rather than silently ignored.
+#[cfg(feature = "gpu")]
+fn simulate_gpu_checked(circuit: &Circuit, opts: &SimOptions) -> Result<Vec<NodeResult>, String> {
+    if opts.block_size.is_some() {
+        return Err(String::from(
+            "block_size is a CPU chunk parameter and cannot be combined with gpu mode; \
+             the GPU sizes its tiles from the memory the device reports",
+        ));
+    }
+    let (start, count) = resolve_range(circuit, opts)?;
+    crate::sim::gpu::simulate_gpu(circuit, start, count)
+}
+
+#[cfg(not(feature = "gpu"))]
+fn simulate_gpu_checked(_circuit: &Circuit, _opts: &SimOptions) -> Result<Vec<NodeResult>, String> {
+    Err(String::from(
+        "This build has no GPU backend: circuit_sim was compiled without the `gpu` feature. \
+         Rebuild with `cargo build --release` (the feature is on by default).",
+    ))
+}
+
+fn simulate_chunk_checked(circuit: &Circuit, opts: &SimOptions) -> Result<Vec<NodeResult>, String> {
+    let (start, count) = resolve_range(circuit, opts)?;
     if opts.block_size == Some(0) {
         return Err(String::from("block size must be greater than zero"));
     }

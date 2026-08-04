@@ -9,6 +9,7 @@
 #   ./fast_start.sh --dev      # also install development deps (pytest, ruff, ...)
 #   ./fast_start.sh --docs     # also install documentation deps (mkdocs, ...)
 #   ./fast_start.sh --no-native # skip -C target-cpu=native (portable builds)
+#   ./fast_start.sh --no-gpu   # build the simulator without the wgpu GPU backend
 #   ./fast_start.sh --help
 #
 # The flags can be combined, for example: ./fast_start.sh --dev --docs
@@ -21,10 +22,11 @@ cd "$SCRIPT_DIR"
 INSTALL_DEV=0
 INSTALL_DOCS=0
 USE_NATIVE=1
+BUILD_GPU=1
 PY_BIN="${PYTHON:-python3}"
 
 print_usage() {
-    sed -n '2,15p' "$0"
+    sed -n '2,16p' "$0"
 }
 
 for arg in "$@"; do
@@ -32,6 +34,7 @@ for arg in "$@"; do
         --dev) INSTALL_DEV=1 ;;
         --docs) INSTALL_DOCS=1 ;;
         --no-native) USE_NATIVE=0 ;;
+        --no-gpu) BUILD_GPU=0 ;;
         -h|--help) print_usage; exit 0 ;;
         *)
             echo "Unknown argument: $arg" >&2
@@ -76,8 +79,14 @@ else
     log "Building portable binaries (no -C target-cpu=native)"
 fi
 
-log "Building iron_circuit_sim (entropy simulator) in release mode"
-( cd circuitropy/iron_circuit_sim && cargo build --release )
+SIM_FEATURES=()
+if [[ $BUILD_GPU -eq 1 ]]; then
+    log "Building iron_circuit_sim (entropy simulator) in release mode, with the GPU backend"
+else
+    log "Building iron_circuit_sim (entropy simulator) in release mode, CPU only (--no-gpu)"
+    SIM_FEATURES+=(--no-default-features)
+fi
+( cd circuitropy/iron_circuit_sim && cargo build --release "${SIM_FEATURES[@]}" )
 
 log "Building eo_do_rs (parallel EO/DO transformer) in release mode"
 ( cd circuitropy/eo_do_rs && cargo build --release )

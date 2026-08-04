@@ -9,6 +9,8 @@ pub enum Command {
     Merge(MergeArgs),
     Energy(EnergyArgs),
     Serve,
+    /// List the GPU adapters the build can reach, then exit.
+    Devices,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +18,7 @@ pub enum SimulationMode {
     Auto,
     Full,
     Chunk,
+    Gpu,
 }
 
 pub struct SimArgs {
@@ -46,9 +49,10 @@ impl SimulationMode {
             "auto" => Self::Auto,
             "full" => Self::Full,
             "chunk" => Self::Chunk,
+            "gpu" => Self::Gpu,
             other => {
                 eprintln!(
-                    "Invalid value for --mode: {} (expected auto, full, or chunk)",
+                    "Invalid value for --mode: {} (expected auto, full, chunk, or gpu)",
                     other
                 );
                 std::process::exit(1);
@@ -62,10 +66,11 @@ pub fn parse_args() -> Command {
 
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  circuit_sim <input.json> [-o out.txt] [--no-report] [--mode auto|full|chunk]\n             \
+            "Usage:\n  circuit_sim <input.json> [-o out.txt] [--no-report] [--mode auto|full|chunk|gpu]\n             \
              [--start <u64>] [--count <u64>] [--block-size <u64>] [--binary <partial.bin>]\n  \
              circuit_sim merge <p1.bin> [p2.bin …] [-o out.txt]\n  \
              circuit_sim energy <gate_id> <p1.bin> [p2.bin …] [--json]\n  \
+             circuit_sim devices\n  \
              circuit_sim serve"
         );
         std::process::exit(1);
@@ -73,6 +78,10 @@ pub fn parse_args() -> Command {
 
     if args[1] == "serve" {
         return Command::Serve;
+    }
+
+    if args[1] == "devices" {
+        return Command::Devices;
     }
 
     if args[1] == "merge" {

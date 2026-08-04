@@ -39,7 +39,7 @@ fn resolve_fanin_sig<'a>(
 }
 
 /// Collect all PIs referenced by any gate fanin.
-fn collect_needed_pis(circuit: &Circuit) -> HashSet<u32> {
+pub(crate) fn collect_needed_pis(circuit: &Circuit) -> HashSet<u32> {
     let mut needed_pis: HashSet<u32> = HashSet::new();
     for gate in circuit.gates.values() {
         for &(src_id, _) in &gate.fanin {

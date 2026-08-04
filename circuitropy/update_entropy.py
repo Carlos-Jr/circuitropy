@@ -174,6 +174,7 @@ def update_entropy(
     parallel_chunks: int = 2,
     save_entropy: bool = False,
     entropy_dir: str | os.PathLike[str] | None = None,
+    gpu: bool = False,
 ) -> float:
     """Simulate the circuit and store the total Shannon entropy in self.entropy.
 
@@ -208,6 +209,14 @@ def update_entropy(
         Optional directory for saved partial files. When omitted and
         ``save_entropy=True``, a temporary directory is kept alive by this
         object.
+    gpu : bool
+        Run the whole-table sweep on the video card instead of the CPU. The
+        counts are exact integers computed the same way, so the entropy is
+        bit-identical; only the runtime changes. Opening the device costs
+        about 100 ms, so it only pays off from a few hundred thousand input
+        vectors up — roughly 18 PIs. Raises if no GPU adapter is available
+        rather than falling back silently, and is incompatible with
+        ``save_entropy`` (which needs the chunk-partial subprocess path).
 
     Returns
     -------
@@ -220,6 +229,16 @@ def update_entropy(
         raise ValueError(
             "save_entropy=True requires chunk mode. "
             "Call update_entropy(chunks=N, save_entropy=True)."
+        )
+    if gpu and save_entropy:
+        raise ValueError(
+            "gpu=True cannot be combined with save_entropy=True; the partial "
+            "files come from the CPU chunk path. Run update_entropy(gpu=True) "
+            "for the total, or drop gpu=True to keep per-gate partials."
+        )
+    if gpu and os.environ.get("CIRCUITROPY_NO_SERVER"):
+        raise ValueError(
+            "gpu=True needs the persistent server path; unset CIRCUITROPY_NO_SERVER."
         )
     if not self.node:
         raise ValueError(
@@ -234,7 +253,9 @@ def update_entropy(
     max_support = max((len(n["suport"]) for n in self.node), default=0)
 
     use_chunk = chunks is not None or max_support > _FULL_MODE_MAX_SUPPORT
-    if chunks is None and max_support > _FULL_MODE_MAX_SUPPORT:
+    # GPU mode sweeps the global table, so the full-mode support ceiling that
+    # forces an explicit chunk count on the CPU does not apply to it.
+    if chunks is None and max_support > _FULL_MODE_MAX_SUPPORT and not gpu:
         raise ValueError(
             "This circuit requires chunk mode because max gate support exceeds 25. "
             "Pass chunks=<N> to choose how many parallel chunks to run."
@@ -246,7 +267,9 @@ def update_entropy(
         clear_saved_entropy(self)
         response = shared_server().simulate(
             circuit_json,
-            mode="chunk" if use_chunk else "full",
+            # GPU mode sweeps the whole truth table like chunk mode does, so it
+            # replaces both CPU modes rather than only the chunk one.
+            mode="gpu" if gpu else ("chunk" if use_chunk else "full"),
         )
         self.entropy = float(response["total_entropy"])
         return self.entropy

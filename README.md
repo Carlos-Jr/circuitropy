@@ -11,7 +11,9 @@ In practice, it lets you:
 - **Parse** a Verilog netlist into a simple internal representation (`pi`,
   `po`, `node`) that you can inspect and edit directly.
 - **Measure** size, depth and Landauer-related entropy, using a bundled Rust
-  simulator for the entropy runs.
+  simulator for the entropy runs — on the CPU, or on the video card
+  (`update_entropy(gpu=True)`) for the same counts about 9–16× faster on large
+  circuits.
 - **Transform** circuits with energy-oriented (EO) and depth-oriented (DO)
   passes, external ABC scripts, or your own passes chained in a pipeline.
 - **Compare** the original and optimized versions of a circuit, side by side or
@@ -98,6 +100,7 @@ Then build the two Rust binaries once:
 
 ```bash
 # Entropy simulator, used by update_entropy()
+# (add --no-default-features to skip the wgpu GPU backend)
 cd circuitropy/iron_circuit_sim && RUSTFLAGS="-C target-cpu=native" cargo build --release && cd ../..
 
 # EO/DO transformer, used by apply()

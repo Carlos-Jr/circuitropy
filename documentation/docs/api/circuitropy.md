@@ -70,7 +70,7 @@ implementation and emits a `RuntimeWarning`. See
 [Apply Optimizations](../guides/optimization.md) for the
 `CIRCUITROPY_EODO_BACKEND` and `CIRCUITROPY_EODO_BIN` environment variables.
 
-## `update_entropy(chunks=2, parallel_chunks=2)`
+## `update_entropy(chunks=2, parallel_chunks=2, gpu=False)`
 
 Computes total circuit entropy in bits, stores it in `self.entropy`, and returns
 the value.
@@ -89,6 +89,14 @@ gate queries:
 
 ```python
 tb.update_entropy(chunks=8, save_entropy=True)
+```
+
+Pass `gpu=True` to sweep the whole truth table on the video card instead, with
+bit-identical counts and roughly 9–16× less runtime past ~18 PIs — see
+[Shannon Entropy](../guides/entropy.md#gpu-mode):
+
+```python
+energy = tb.update_entropy(gpu=True)
 ```
 
 ## `energy_in(gate_id, detailed=False)`

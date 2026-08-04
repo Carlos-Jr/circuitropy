@@ -22,5 +22,7 @@ pub use circuit::{
 pub use incremental::{EditReport, IncrementalCircuit, MAX_INCREMENTAL_PIS};
 pub use sim::chunk::simulate_chunk;
 pub use sim::full::process_circuit;
+#[cfg(feature = "gpu")]
+pub use sim::gpu::{devices as gpu_devices, simulate_gpu, GpuInfo};
 pub use sim::shared::{pushforward_output_joint, NodeResult};
 pub use stats::{entropy, local_entropy, total_entropy};

@@ -148,6 +148,7 @@ The method accepts these parameters:
 | `parallel_chunks` | Number of chunks executed simultaneously. Defaults to `2`. |
 | `save_entropy` | Keep binary chunk partials so `energy_in(gate_id)` can query local entropy later. Defaults to `False`. |
 | `entropy_dir` | Optional directory where saved partials are written when `save_entropy=True`. |
+| `gpu` | Run the sweep on the video card instead of the CPU. Defaults to `False`. |
 
 | Call | Mode |
 |---|---|
@@ -155,6 +156,7 @@ The method accepts these parameters:
 | `update_entropy(chunks=N)` | Chunk mode with `N` chunks and `parallel_chunks=2`. |
 | `update_entropy(chunks=N, parallel_chunks=P)` | Chunk mode with `N` chunks and `P` simultaneous chunks. |
 | `update_entropy(chunks=None)` | Full mode when the largest gate support has up to 25 PIs. |
+| `update_entropy(gpu=True)` | GPU mode: the whole truth table on the video card. |
 
 Chunks are dispatched in successive batches of `parallel_chunks` until all
 chunks have been processed. Chunk results are merged automatically. Temporary
@@ -186,14 +188,47 @@ To force full mode on circuits with manageable support:
 entropy = tb.update_entropy(chunks=None)
 ```
 
+## GPU mode
+
+`gpu=True` runs the same whole-table sweep on the video card, through
+[wgpu](https://wgpu.rs) — so Vulkan, Metal, DX12 or GL, on AMD, NVIDIA, Intel
+and Apple, with no vendor SDK to install. The adapter and its free memory are
+detected automatically; the simulator picks the discrete GPU when there is one
+and sizes its work to the memory the device reports.
+
+```python
+entropy = tb.update_entropy(gpu=True)
+```
+
+The counts behind the entropy are exact integers computed the same way as on
+the CPU, so the result is **identical bit for bit** — only the runtime changes.
+On an AMD Radeon RX 9060 XT against a 16-thread Ryzen 7 5700G, a 24-PI /
+5416-gate circuit goes from 2.4 s to 0.27 s (**9×**), and a 30-PI / 6000-gate
+sweep of 2²⁶ vectors from 10.2 s to 0.63 s (**16×**).
+
+!!! note
+    Opening the device costs about 100 ms, which is the whole runtime for a
+    small circuit. GPU mode only pays off from a few hundred thousand input
+    vectors up — roughly 18 PIs. Below that the CPU modes are faster.
+
+!!! warning
+    `gpu=True` raises if no GPU adapter is available, rather than falling back
+    silently, and cannot be combined with `save_entropy=True` (the per-gate
+    partial files come from the CPU chunk path). Run
+    `circuit_sim devices` to see which adapters the build can reach.
+
 ## When to use chunks
 
 | Number of PIs | Full table size | Recommendation |
 |---|---:|---|
 | Up to 20 | Up to 1 M rows | `chunks=2` by default; `chunks=None` keeps full mode viable. |
 | 21 to 25 | 2 M to 33 M rows | `chunks=2` is usually fine; full mode can still be used explicitly. |
-| 26 to 35 | 64 M to 34 G rows | Use chunk mode with roughly 32 to 1024 chunks. |
+| 26 to 35 | 64 M to 34 G rows | Use chunk mode with roughly 32 to 1024 chunks, or `gpu=True`. |
 | More than 35 | More than 34 G rows | Chunk mode is mandatory; use many chunks. |
+
+From about 18 PIs upward, `gpu=True` replaces the chunk tuning entirely on a
+machine with a video card: it sweeps the whole table in one call and needs no
+`chunks`/`parallel_chunks` at all.
 
 !!! warning
     Chunk mode accepts at most 63 primary inputs due to the 64-bit simulator
