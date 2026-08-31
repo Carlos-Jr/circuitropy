@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::{simulate, SimMode, SimOptions};
-use crate::circuit::{parse_circuit, FanoutEntry, Op};
+use crate::circuit::{load_circuit, parse_circuit, Circuit, FanoutEntry, Op};
 use crate::incremental::IncrementalCircuit;
 use crate::stats::{entropy, local_entropy, total_entropy};
 
@@ -17,6 +17,10 @@ use crate::stats::{entropy, local_entropy, total_entropy};
 struct Request {
     cmd: String,
     circuit: Option<serde_json::Value>,
+    /// Path to a circuit file, as an alternative to the inline `circuit`. This
+    /// is how an AIGER netlist reaches the server: `.aig` is binary, so it
+    /// cannot travel inside a JSONL field.
+    circuit_file: Option<String>,
     mode: Option<String>,
     start: Option<u64>,
     count: Option<u64>,
@@ -55,6 +59,9 @@ struct FanoutSpec {
 ///                  "input_entropy","output_entropy","energy"}...]?}
 ///   {"cmd":"exit"}
 ///     → {"ok":true,"bye":true} and the server stops.
+///
+/// `sim` and `inc_load` take the circuit either inline in `circuit` or as a
+/// path in `circuit_file`, which also accepts `.aig`/`.aag` netlists.
 ///
 /// An incremental session (`inc_init`/`inc_load`, then `inc_add`/
 /// `inc_replace`/`inc_remove`/`inc_set_pos` edits and `inc_total`/
@@ -115,13 +122,28 @@ fn handle_line(line: &str, session: &mut Option<IncrementalCircuit>) -> (serde_j
     }
 }
 
+/// Resolve the circuit a request refers to: inline overview JSON in `circuit`,
+/// or a path in `circuit_file` (overview JSON or AIGER, detected from the
+/// file's own bytes).
+fn request_circuit(request: &Request, cmd: &str) -> Result<Circuit, String> {
+    match (&request.circuit, &request.circuit_file) {
+        (Some(value), None) => parse_circuit(&value.to_string()).map(|(circuit, _)| circuit),
+        (None, Some(path)) => load_circuit(path).map(|(circuit, _)| circuit),
+        (Some(_), Some(_)) => Err(format!(
+            "{} accepts either `circuit` or `circuit_file`, not both",
+            cmd
+        )),
+        (None, None) => Err(format!(
+            "{} requires a `circuit` (inline overview JSON) or `circuit_file` (path to a .json, \
+             .aig or .aag netlist) field",
+            cmd
+        )),
+    }
+}
+
 fn handle_sim(request: &Request) -> serde_json::Value {
-    let Some(circuit_value) = &request.circuit else {
-        return json!({"ok": false, "error": "sim requires a `circuit` field"});
-    };
-    let circuit_text = circuit_value.to_string();
-    let (circuit, _hash) = match parse_circuit(&circuit_text) {
-        Ok(parsed) => parsed,
+    let circuit = match request_circuit(request, "sim") {
+        Ok(circuit) => circuit,
         Err(e) => return json!({"ok": false, "error": e}),
     };
 
@@ -234,11 +256,8 @@ fn incremental_dispatch(
             }
         }
         "inc_load" => {
-            let Some(circuit_value) = &request.circuit else {
-                return json!({"ok": false, "error": "inc_load requires a `circuit` field"});
-            };
-            let loaded = parse_circuit(&circuit_value.to_string())
-                .and_then(|(circuit, _)| IncrementalCircuit::from_circuit(&circuit));
+            let loaded = request_circuit(request, "inc_load")
+                .and_then(|circuit| IncrementalCircuit::from_circuit(&circuit));
             match loaded {
                 Ok(inc) => {
                     let response = json!({

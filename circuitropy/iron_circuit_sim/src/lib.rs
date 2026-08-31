@@ -1,5 +1,5 @@
 //! Objetivo: expor a organizacao modular e a API publica da simulacao.
-//! Entradas: comandos parseados da CLI e circuitos parseados de JSON.
+//! Entradas: comandos parseados da CLI e circuitos lidos de overview JSON ou AIGER.
 //! Saidas: funcoes reutilizaveis para executar simulacao, merge, servidor e relatorios.
 
 pub mod api;
@@ -12,14 +12,16 @@ pub mod server;
 pub mod sim;
 pub mod stats;
 
-// Public library surface: parse a circuit from JSON text, simulate it in any
-// mode without touching disk, and turn joint counts into entropies.
+// Public library surface: parse a circuit from overview JSON text or AIGER
+// bytes, simulate it in any mode without touching disk, and turn joint counts
+// into entropies.
 pub use api::{max_support_len, simulate, SimMode, SimOptions, AUTO_FULL_MAX_SUPPORT};
 pub use circuit::{
-    fanin_joint_map, load_circuit, parse_circuit, Circuit, FaninJoint, FanoutEntry, Gate, Op,
-    MAX_GATE_ARITY,
+    fanin_joint_map, load_circuit, parse_circuit, parse_circuit_bytes, Circuit, FaninJoint,
+    FanoutEntry, Gate, Op, MAX_GATE_ARITY,
 };
 pub use incremental::{EditReport, IncrementalCircuit, MAX_INCREMENTAL_PIS};
+pub use io::aiger::{is_aiger, parse_aiger};
 pub use sim::chunk::simulate_chunk;
 pub use sim::full::process_circuit;
 #[cfg(feature = "gpu")]

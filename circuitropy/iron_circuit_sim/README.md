@@ -8,9 +8,9 @@ behind `Circuitropy.update_entropy()`, but it is also a standalone CLI, a JSONL
 server, and a Rust library.
 
 This document is a complete article on how the simulator works: the metric it
-computes, a small circuit worked out by hand, the input format, each simulation
-mode with usage examples (CPU and GPU), and the bit-parallel kernel that makes
-it fast.
+computes, a small circuit worked out by hand, the input formats (overview JSON
+and AIGER), each simulation mode with usage examples (CPU and GPU), and the
+bit-parallel kernel that makes it fast.
 
 ## 1. What the simulator computes
 
@@ -136,7 +136,14 @@ circuitropy analyze tests/fixtures/half_adder.v
 cargo run --release -- half_adder.json -o counts.txt
 ```
 
-## 3. Input JSON format
+## 3. Input formats
+
+The simulator reads two kinds of file and picks between them from the file's
+own leading bytes rather than from its extension: an AIGER netlist announces
+itself with `aig`/`aag` in its header line, and anything else is read as the
+overview JSON.
+
+### 3.1 Overview JSON
 
 The circuit is read from an *overview* JSON (the same document
 `Circuitropy.to_json()` writes — the versioned schema envelope is accepted,
@@ -181,7 +188,7 @@ In the example, node 4 has 3 fanins and 4 outputs: `MAJ(1,2,3)`, `1 AND 2`, a
 wire of input 1 and an inverted wire of input 2. Another node consuming output
 1 would reference it as `[4, 1]`.
 
-### Parser validations
+#### Parser validations
 
 The parser rejects malformed circuits instead of producing silent garbage:
 
@@ -196,6 +203,72 @@ The parser rejects malformed circuits instead of producing silent garbage:
   directly plus the `suport` of every fanin node. Full mode sizes and
   reindexes truth tables by `suport`, so an undeclared dependency would
   silently produce wrong counts — hence it is validated up front.
+
+### 3.2 AIGER netlists (`.aig`, `.aag`)
+
+Both AIGER encodings are read natively — the binary `.aig` that ABC and the
+public benchmark suites ship, and the ASCII `.aag`. They go anywhere a circuit
+JSON goes:
+
+```bash
+cargo run --release -- circuit.aig -o counts.txt
+cargo run --release -- circuit.aig --mode gpu --no-report
+cargo run --release -- circuit.aag --mode chunk --start 0 --count 65536 --binary part_0.bin
+```
+
+An AIG is a special case of the schema above: every gate is a two-input `&`
+whose inversions sit on the fanin **edges**, which is exactly what a fanout
+entry's `invert` flags encode. The translation is therefore structural — one
+AIGER AND gate becomes one node, with the same two fanins and the same
+polarities — so what gets reported is the entropy of the AIG as written, not of
+some re-synthesized version of it. AIGER variable indices become node ids, and
+the inputs keep their file order, since PI `k` owns bit `k` of the enumerated
+vector.
+
+Two things AIGER expresses at the literal level have no literal-level
+counterpart in the schema, so they become explicit nodes. Both are free:
+
+- a **negated output**, because `pos` lists node ids and carries no polarity:
+  it becomes a `-` wire with `invert = 1`. A wire is a bijection, so
+  `H(X) = H(Y)` and it contributes exactly 0 bits. Two negated outputs of one
+  signal share a single inverter;
+- a **constant output**, because the schema has no constant op: it is lowered
+  to `anchor & ~anchor` (or `anchor | ~anchor`), exactly as the Verilog front
+  end lowers `assign po = 1'b0` (section 1). Such a node reads nothing, so
+  `H(X) = H(Y) = 0`.
+
+A netlist whose outputs are all negated therefore reports more nodes than the
+file has AND gates, and the same total entropy. Constants *inside* the netlist
+are folded rather than materialized (`x & 0 = 0`, `x & 1 = x`), which keeps an
+anchor PI out of the `suport` of everything downstream; a gate reading both
+polarities of one signal (`x & ~x`) is a real gate in the file and is kept as a
+node, reading nothing and costing nothing.
+
+The reader is checked against ABC on real netlists: reading `circuit.aig`
+directly, and reading the JSON circuitropy derives from
+`abc -c 'read_aiger circuit.aig; write_verilog circuit.v'`, give the same
+per-gate joint histograms gate for gate — the only extra nodes on the AIGER
+side being the zero-energy ones above. `full`, `chunk` and `gpu` then agree
+bit for bit on the `.aig` as they do on any other input.
+
+The two front ends can still differ in the last ULP of the *total*, because
+they do not always order a gate's two fanins the same way: the histogram is
+then a permutation of the same integer counts, and `H = -Σ p·log2(p)` sums the
+same terms in a different order. That is float non-associativity across two
+front ends, not a difference in what was counted; every count is exact.
+
+#### What is rejected
+
+Latches (this simulator is combinational — strip them with
+`abc -c 'read in.aig; comb; write out.aig'`), the AIGER 1.9 model-checking
+sections (bad states, invariant constraints, justice, fairness), headers whose
+counts do not fit the bytes that follow, literals naming no variable, a
+variable defined twice or used as both an input and a gate, and cyclic
+definitions. The `.aag` gates may come in **any** order — the AIGER spec's own
+half-adder example defines its first gate in terms of two gates listed below it
+— so definitions are resolved by an explicit topological walk rather than by
+trusting file order. Whatever the front end, the resulting circuit then goes
+through the same structural validation as the JSON path (section 3.1).
 
 ## 4. Simulation modes
 
@@ -494,7 +567,7 @@ unaligned ranges, partial last words, multi-tile sweeps and PI indices past the
 ## 6. Command-line interface
 
 ```bash
-circuit_sim <input.json> [-o states.txt] [--no-report] [--mode auto|full|chunk|gpu] \
+circuit_sim <input.json|.aig|.aag> [-o states.txt] [--no-report] [--mode auto|full|chunk|gpu] \
   [--start <u64>] [--count <u64>] [--block-size <u64>] [--binary <partial.bin>]
 circuit_sim merge <p1.bin> [p2.bin ...] [-o merged.txt]
 circuit_sim energy <gate_id> <p1.bin> [p2.bin ...] [--json]
@@ -525,10 +598,16 @@ response per line (flushed after every request):
   → {"ok":true,"total_entropy":f64,"n_nodes":n,"n_pis":k,
      "nodes":[{"gate","n_inputs","n_outputs","total",
                "input_entropy","output_entropy","energy"}...]?}
+{"cmd":"sim","circuit_file":"/path/to/circuit.aig","mode":"full"}
+  → same response, with the circuit read from disk
 {"cmd":"exit"}
   → {"ok":true,"bye":true}
 ```
 
+- `sim` and `inc_load` take the circuit either inline in `circuit` (overview
+  JSON) or as a path in `circuit_file`, which accepts every input format of
+  section 3. `circuit_file` is the only way to hand the server an `.aig`: it is
+  binary, so it cannot travel inside a JSONL field. Sending both is an error.
 - `nodes` is included only when `per_gate` is true; `n_inputs` is how many
   signals the node reads (section 1), which can be fewer than its fanins.
 - `"mode":"gpu"` runs section 4.4 in-process; the device is opened per request,
@@ -596,6 +675,18 @@ let s = total_entropy(&results);
 exiting the process; `load_circuit`, `process_circuit`, `simulate_chunk`,
 `pushforward_output_joint`, `entropy`, `local_entropy`, `fanin_joint_map` and
 `NodeResult` are also re-exported at the crate root.
+
+The input formats of section 3 have entry points of their own. `parse_circuit`
+is JSON-only; `parse_circuit_bytes` takes raw bytes and dispatches on the
+format, which is what `load_circuit` does for a path:
+
+```rust
+use circuit_sim::{is_aiger, parse_aiger, parse_circuit_bytes};
+
+let bytes = std::fs::read("circuit.aig")?;
+assert!(is_aiger(&bytes));
+let (circuit, hash) = parse_aiger(&bytes)?;      // or parse_circuit_bytes(&bytes)
+```
 
 `SimMode::Gpu` runs section 4.4 through the same entry point. For repeated
 simulations, hold the device open instead of paying for it every call:
@@ -674,7 +765,9 @@ record schema and overlap between `[start, start + count)` ranges.
 
 - `main.rs` — binary bootstrap · `lib.rs` — module registration
 - `cli.rs` — command-line parsing · `app.rs` — orchestration of sim/merge flows
-- `circuit.rs` — circuit domain and JSON parser
+- `circuit.rs` — circuit domain, JSON parser, format dispatch and the
+  structural validation every front end runs
+- `io/aiger.rs` — AIGER reader, both encodings (section 3.2)
 - `stats.rs` — entropy from counts
 - `sim/shared.rs` — bit-parallel kernel and shared utilities (section 5)
 - `sim/full.rs` — full simulation · `sim/chunk.rs` — chunk simulation

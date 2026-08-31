@@ -1,5 +1,5 @@
-//! Objetivo: definir o dominio do circuito e carregar o JSON de entrada.
-//! Entradas: caminho do arquivo JSON e dados serializados do circuito combinacional.
+//! Objetivo: definir o dominio do circuito e carregar o circuito de entrada.
+//! Entradas: caminho de um overview JSON ou de um netlist AIGER (`.aig`/`.aag`).
 //! Saidas: `Circuit` indexado por nivel/gate e o hash do arquivo para partials.
 
 use serde::Deserialize;
@@ -13,6 +13,7 @@ macro_rules! ensure {
         }
     };
 }
+pub(crate) use ensure;
 
 #[derive(Deserialize)]
 struct CircuitJson {
@@ -245,10 +246,29 @@ pub struct Circuit {
     pub levels: BTreeMap<u32, Vec<u32>>,
 }
 
+/// Load a circuit from disk in any supported input format: the overview JSON
+/// and the AIGER netlists (`.aig` binary, `.aag` ASCII). The format is picked
+/// from the file's own leading bytes, not from its extension.
 pub fn load_circuit(path: &str) -> Result<(Circuit, u64), String> {
-    let data = std::fs::read_to_string(path)
-        .map_err(|e| format!("Cannot read JSON file {}: {}", path, e))?;
-    parse_circuit(&data)
+    let data =
+        std::fs::read(path).map_err(|e| format!("Cannot read circuit file {}: {}", path, e))?;
+    parse_circuit_bytes(&data)
+}
+
+/// Parse whichever input format `data` holds. AIGER files announce themselves
+/// with an `aig`/`aag` magic in the header line; anything else is read as the
+/// overview JSON.
+pub fn parse_circuit_bytes(data: &[u8]) -> Result<(Circuit, u64), String> {
+    if crate::io::aiger::is_aiger(data) {
+        return crate::io::aiger::parse_aiger(data);
+    }
+    let text = std::str::from_utf8(data).map_err(|_| {
+        String::from(
+            "Circuit file is neither an overview JSON (not valid UTF-8) nor an AIGER netlist \
+             (the header line does not start with `aig` or `aag`)",
+        )
+    })?;
+    parse_circuit(text)
 }
 
 pub fn parse_circuit(data: &str) -> Result<(Circuit, u64), String> {
@@ -412,93 +432,99 @@ pub fn parse_circuit(data: &str) -> Result<(Circuit, u64), String> {
         }
     }
 
-    validate_references(&cj, &pi_set, &gates)?;
+    let circuit = Circuit {
+        pis: cj.pis,
+        pos: cj.pos,
+        pi_set,
+        gates,
+        max_level,
+        levels,
+    };
+    validate_circuit(&circuit)?;
 
-    Ok((
-        Circuit {
-            pis: cj.pis,
-            pos: cj.pos,
-            pi_set,
-            gates,
-            max_level,
-            levels,
-        },
-        circuit_hash,
-    ))
+    Ok((circuit, circuit_hash))
 }
 
 /// Cross-node validation: every fanin reference must point at an existing
 /// PI or node output, come from a strictly lower level, and be covered by the
-/// consumer's declared `suport`. The support check matters because full mode
-/// sizes and reindexes truth tables by `suport`; an undeclared dependency
-/// would silently produce wrong counts instead of failing.
-fn validate_references(
-    cj: &CircuitJson,
-    pi_set: &HashSet<u32>,
-    gates: &HashMap<u32, Gate>,
-) -> Result<(), String> {
-    let node_level: HashMap<u32, u32> = cj.nodes.iter().map(|n| (n.id, n.level)).collect();
+/// consumer's `suport`. The support check matters because full mode sizes and
+/// reindexes truth tables by `suport`; an undeclared dependency would silently
+/// produce wrong counts instead of failing.
+///
+/// Every front end runs this — the JSON parser and the AIGER reader alike — so
+/// a circuit that reaches the simulator is structurally sound whatever file it
+/// came from. Nodes are visited level by level, so the reported error is stable
+/// across runs even though `gates` is a hash map.
+pub(crate) fn validate_circuit(circuit: &Circuit) -> Result<(), String> {
+    let mut node_level: HashMap<u32, u32> = HashMap::with_capacity(circuit.gates.len());
+    for (&level, ids) in &circuit.levels {
+        for &id in ids {
+            node_level.insert(id, level);
+        }
+    }
 
-    for n in &cj.nodes {
-        let g = &gates[&n.id];
-        for (fi, &(src_id, src_out_idx)) in g.fanin.iter().enumerate() {
-            if pi_set.contains(&src_id) {
-                ensure!(
-                    src_out_idx == 0,
-                    "Node {}: fanin[{}] uses output {} of PI {}; PIs have only output 0",
-                    n.id,
-                    fi,
-                    src_out_idx,
-                    src_id
-                );
-                ensure!(
-                    g.support.binary_search(&src_id).is_ok(),
-                    "Node {}: fanin[{}] reads PI {} but `suport` {:?} does not contain it",
-                    n.id,
-                    fi,
-                    src_id,
-                    g.support
-                );
-            } else if let Some(src_gate) = gates.get(&src_id) {
-                ensure!(
-                    (src_out_idx as usize) < src_gate.fanout.len(),
-                    "Node {}: fanin[{}] uses output {} of node {}, which has only {} outputs",
-                    n.id,
-                    fi,
-                    src_out_idx,
-                    src_id,
-                    src_gate.fanout.len()
-                );
-                ensure!(
-                    node_level[&src_id] < n.level,
-                    "Node {}: fanin[{}] reads node {} at level {}, but node {} is at level {}; fanins must come from strictly lower levels",
-                    n.id,
-                    fi,
-                    src_id,
-                    node_level[&src_id],
-                    n.id,
-                    n.level
-                );
-                ensure!(
-                    is_sorted_subset(&src_gate.support, &g.support),
-                    "Node {}: `suport` {:?} does not contain the support {:?} of fanin node {}",
-                    n.id,
-                    g.support,
-                    src_gate.support,
-                    src_id
-                );
-            } else {
-                return Err(format!(
-                    "Node {}: fanin[{}] references unknown id {}",
-                    n.id, fi, src_id
-                ));
+    for (&level, ids) in &circuit.levels {
+        for &id in ids {
+            let g = &circuit.gates[&id];
+            for (fi, &(src_id, src_out_idx)) in g.fanin.iter().enumerate() {
+                if circuit.pi_set.contains(&src_id) {
+                    ensure!(
+                        src_out_idx == 0,
+                        "Node {}: fanin[{}] uses output {} of PI {}; PIs have only output 0",
+                        id,
+                        fi,
+                        src_out_idx,
+                        src_id
+                    );
+                    ensure!(
+                        g.support.binary_search(&src_id).is_ok(),
+                        "Node {}: fanin[{}] reads PI {} but `suport` {:?} does not contain it",
+                        id,
+                        fi,
+                        src_id,
+                        g.support
+                    );
+                } else if let Some(src_gate) = circuit.gates.get(&src_id) {
+                    ensure!(
+                        (src_out_idx as usize) < src_gate.fanout.len(),
+                        "Node {}: fanin[{}] uses output {} of node {}, which has only {} outputs",
+                        id,
+                        fi,
+                        src_out_idx,
+                        src_id,
+                        src_gate.fanout.len()
+                    );
+                    ensure!(
+                        node_level[&src_id] < level,
+                        "Node {}: fanin[{}] reads node {} at level {}, but node {} is at level {}; fanins must come from strictly lower levels",
+                        id,
+                        fi,
+                        src_id,
+                        node_level[&src_id],
+                        id,
+                        level
+                    );
+                    ensure!(
+                        is_sorted_subset(&src_gate.support, &g.support),
+                        "Node {}: `suport` {:?} does not contain the support {:?} of fanin node {}",
+                        id,
+                        g.support,
+                        src_gate.support,
+                        src_id
+                    );
+                } else {
+                    return Err(format!(
+                        "Node {}: fanin[{}] references unknown id {}",
+                        id, fi, src_id
+                    ));
+                }
             }
         }
     }
 
-    for &po in &cj.pos {
+    for &po in &circuit.pos {
         ensure!(
-            pi_set.contains(&po) || gates.contains_key(&po),
+            circuit.pi_set.contains(&po) || circuit.gates.contains_key(&po),
             "PO {} references an unknown id",
             po
         );
@@ -538,7 +564,7 @@ fn looks_like_legacy_schema(data: &str) -> bool {
     first.get("op").is_some() && first.get("fanout").is_none()
 }
 
-fn fnv1a_hash(data: &[u8]) -> u64 {
+pub(crate) fn fnv1a_hash(data: &[u8]) -> u64 {
     let mut h = 14695981039346656037u64;
     for &b in data {
         h ^= b as u64;
