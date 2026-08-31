@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import TypedDict
 
 ALL_MODES = ("gpu", "chunk", "full")
 
@@ -88,9 +89,19 @@ KERNEL_RE = re.compile(r"GPU kernel time ([0-9.]+)ms")
 ENTROPY_RE = re.compile(r"total_circuit_entropy\s*=\s*([0-9.+-eE]+)")
 
 
+class Run(TypedDict):
+    """One timed execution of a mode. `kernel_ms` is None outside GPU mode,
+    which is the only one that reports a kernel time apart from `compute`."""
+
+    compute_ms: float
+    kernel_ms: float | None
+    wall_ms: float
+    entropy: str
+
+
 def run_once(
     sim_bin: Path, json_path: Path, mode: str, start: int, count: int | None, out: Path
-) -> dict[str, object]:
+) -> Run:
     cmd = [str(sim_bin), str(json_path), "--mode", mode, "-o", str(out)]
     # Full mode enumerates each node's local support, so it takes no range.
     if mode != "full":
@@ -137,12 +148,12 @@ def main() -> int:
         file=sys.stderr,
     )
 
-    results: dict[str, dict[str, object]] = {}
+    results: dict[str, Run] = {}
     reports: dict[str, Path] = {}
     with tempfile.TemporaryDirectory(prefix="circuit_sim_bench.") as tmp:
         for mode in modes:
             out = Path(tmp) / f"counts_{mode}.txt"
-            best: dict[str, object] | None = None
+            best: Run | None = None
             for _ in range(max(1, args.repeat)):
                 run = run_once(sim_bin, json_path, mode, args.start, args.count, out)
                 if best is None or run["compute_ms"] < best["compute_ms"]:
@@ -165,7 +176,8 @@ def main() -> int:
             )
             agreement = "identical" if same else "DIFFERENT"
 
-        baseline = results.get("chunk", {}).get("compute_ms")
+        chunk = results.get("chunk")
+        baseline = chunk["compute_ms"] if chunk else None
         print()
         print(f"{'mode':<8}{'compute (ms)':>14}{'kernel (ms)':>14}{'speedup':>10}  entropy")
         for mode in modes:

@@ -49,6 +49,16 @@ jobs:
           circuitropy doctor
           circuitropy analyze tests/fixtures/half_adder.v
 
+      # The AIGER front end goes through the shipped binary, not just the unit
+      # tests: the same half adder read from a netlist must report the entropy
+      # the JSON path reports.
+      - name: Smoke-test AIGER input
+        run: |
+          ./circuitropy/iron_circuit_sim/target/release/circuit_sim \
+            tests/fixtures/half_adder.aag --mode full -o aiger_counts.txt \
+            | tee aiger_total.txt
+          grep -q '^total_circuit_entropy = 2.877444 bits' aiger_total.txt
+
   rust-tests:
     runs-on: ubuntu-latest
     steps:
