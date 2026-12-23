@@ -28,7 +28,9 @@ const MAX_TREE_INPUTS: u32 = 6;
 /// large ones: a workgroup that claims most of the shared memory keeps every
 /// other workgroup off its compute unit.
 pub fn generate(program: &GpuProgram) -> String {
-    let tree_inputs = program.max_joint_inputs.min(MAX_TREE_INPUTS);
+    // At least 1 even when no gate reads a signal: DX12's compiler rejects the
+    // constant indexes into a one-element `masks`, unreachable as they are.
+    let tree_inputs = program.max_joint_inputs.clamp(1, MAX_TREE_INPUTS);
     let tree_bins = 1u32 << tree_inputs;
 
     format!(

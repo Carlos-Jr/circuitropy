@@ -254,6 +254,8 @@ impl<'a> GpuRun<'a> {
 
         let memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // A failure in the backend's compiler is not a validation error.
+        let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("circuit_sim_kernel"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -266,7 +268,10 @@ impl<'a> GpuRun<'a> {
             compilation_options: Default::default(),
             cache: None,
         });
-        if let Some(error) = pollster::block_on(scope.pop()) {
+        let internal = pollster::block_on(internal_scope.pop());
+        let invalid = pollster::block_on(scope.pop());
+        if let Some(error) = internal.or(invalid) {
+            drop(pollster::block_on(memory_scope.pop()));
             return Err(format!("GPU kernel rejected by the driver: {}", error));
         }
 
@@ -768,6 +773,39 @@ mod tests {
             let want = simulate_chunk(&circuit, start, count, count);
             let got = gpu.simulate(&circuit, start, count).unwrap();
             assert_eq!(got, want, "range [{}, {}+{}) diverged", start, start, count);
+        }
+    }
+
+    #[test]
+    fn gpu_matches_cpu_for_every_joint_width() {
+        // The kernel is generated per width: each tree size, then the wide path.
+        let Some((_guard, gpu)) = simulator() else { return };
+        let pis: Vec<String> = (0..9u32).map(|i| i.to_string()).collect();
+
+        for k in 0..=8u32 {
+            // `x & ~x` reads nothing, one literal is an inverter.
+            let (fanin, literals, invert) = match k {
+                0 => (vec![0], vec![0, 0], vec![0, 1]),
+                1 => (vec![0], vec![0], vec![1]),
+                _ => ((0..k).collect(), (0..k).collect(), vec![0; k as usize]),
+            };
+            let op = if k == 1 { "-" } else { "&" };
+            let wires: Vec<[u32; 2]> = fanin.iter().map(|&pi: &u32| [pi, 0]).collect();
+            let json = format!(
+                r#"{{"file_name":"width","pis":[{}],"pos":[100],"nodes":[{{"id":100,"fanin":{:?},"fanout":[{{"input":{:?},"invert":{:?},"op":"{}"}}],"level":1,"suport":{:?}}}]}}"#,
+                pis.join(","),
+                wires,
+                literals,
+                invert,
+                op,
+                fanin
+            );
+            let (circuit, _) = parse_circuit(&json).unwrap();
+            assert_eq!(program::compile(&circuit).unwrap().max_joint_inputs, k);
+
+            let want = simulate_chunk(&circuit, 0, 512, 512);
+            let got = gpu.simulate(&circuit, 0, 512).unwrap();
+            assert_eq!(got, want, "joint width {} diverged", k);
         }
     }
 
