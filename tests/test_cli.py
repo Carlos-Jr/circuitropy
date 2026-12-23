@@ -170,7 +170,7 @@ def test_batch_reports_every_netlist_despite_a_broken_one(
     netlists = tmp_path / "netlists"
     (netlists / "sub").mkdir(parents=True)
     _netlist(netlists / "a.v")
-    _netlist(netlists / "broken.v", "assign y = a ^ b;")
+    _netlist(netlists / "broken.v", "assign y = a + b;")
     _netlist(netlists / "sub" / "c.sv", TWO_GATES)
     report = tmp_path / "reports" / "out.csv"
 
@@ -252,6 +252,8 @@ def test_visualize_writes_a_png(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metric: str
 ) -> None:
     pytest.importorskip("matplotlib")
+    # Drawing to a file must work where there is no window system, nor a sane Tk.
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", None)
     monkeypatch.chdir(tmp_path)  # the default name is relative to the working directory
 
     assert main(["visualize", HALF_ADDER, "--metric", metric]) == 0

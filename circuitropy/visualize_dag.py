@@ -629,7 +629,8 @@ def visualize_dag(
     figsize, dpi : figure size in inches and resolution.
     """
     try:
-        import matplotlib.pyplot as plt
+        # Not pyplot: it looks for a window system, and this only writes files.
+        from matplotlib.figure import Figure
     except ImportError as exc:
         raise ImportError(
             "matplotlib is required for DAG visualization. Install it with: pip install matplotlib"
@@ -773,7 +774,8 @@ def visualize_dag(
         visible_edges, level_by_id, pos_by_id, orientation
     )
 
-    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
+    fig = Figure(figsize=figsize, dpi=dpi)
+    ax = fig.subplots()
 
     for level, axis_value in axis_by_level.items():
         if orientation == "horizontal":
@@ -906,4 +908,3 @@ def visualize_dag(
     ax.axis("off")
     fig.tight_layout()
     fig.savefig(output_path, bbox_inches="tight")
-    plt.close(fig)

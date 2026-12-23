@@ -1,15 +1,17 @@
 """Writing and reading Verilog keeps what the circuit computes."""
 
 import itertools
+import random
 import re
 from pathlib import Path
 
 import pytest
-from reference_sim import truth_tables
+from reference_sim import random_overview, truth_tables
 
 from circuitropy import Circuitropy
+from circuitropy.iron_server import _BINARY
 
-# Every operator the importer reads, constants on either side, wires out of
+# AND, OR and inversions, constants on either side, wires out of
 # order and escaped names, one of them a keyword.
 NETLIST = r"""
 // a comment
@@ -61,7 +63,7 @@ def _evaluate(verilog: str, inputs: dict[str, int]) -> list[int]:
 
 
 def test_every_operator_is_written_correctly(tmp_path: Path) -> None:
-    """XOR and majority are not read back, so the text is evaluated here."""
+    """The written text is evaluated here, and then imported back."""
     fanout = [
         {"input": [0, 1, 2], "invert": [0, 1, 0], "op": "&"},
         {"input": [0, 1, 2], "invert": [0, 0, 1], "op": "|"},
@@ -114,6 +116,48 @@ def test_every_operator_is_written_correctly(tmp_path: Path) -> None:
     for vector, bits in enumerate(itertools.product((0, 1), repeat=5)):
         inputs = {f"pi{i}": bit for i, bit in enumerate(reversed(bits))}
         assert _evaluate(text, inputs) == list(tables[vector])
+    assert truth_tables(Circuitropy(str(output)).to_json()) == tables
+
+
+def _random_circuit(seed: int, single_output: bool) -> dict:
+    """``random_overview`` with 2 to 5 operands per gate and optionally one output."""
+    rng = random.Random(seed)
+    document = random_overview(rng, max_pis=6)
+    for node in document["nodes"]:
+        for entry in node["fanout"]:
+            if entry["op"] in "&|^":
+                size = rng.randint(2, 5)
+                entry["input"] = [rng.randrange(len(node["fanin"])) for _ in range(size)]
+                entry["invert"] = [rng.randint(0, 1) for _ in range(size)]
+        if single_output:
+            del node["fanout"][1:]
+    if single_output:
+        for node in document["nodes"]:
+            node["fanin"] = [[source, 0] for source, _ in node["fanin"]]
+    return document
+
+
+def _round_trip(document: dict, tmp_path: Path) -> Circuitropy:
+    path = tmp_path / "random.v"
+    Circuitropy.from_json(document).write_verilog(str(path))
+    return Circuitropy(str(path))
+
+
+def test_random_circuits_keep_their_truth_tables(tmp_path: Path) -> None:
+    for seed in range(100):
+        document = _random_circuit(seed, single_output=False)
+        read = _round_trip(document, tmp_path)
+        assert truth_tables(read.to_json()) == truth_tables(document), seed
+
+
+@pytest.mark.skipif(not _BINARY.exists(), reason=f"circuit_sim binary not found at {_BINARY}")
+def test_random_circuits_keep_their_entropy(tmp_path: Path) -> None:
+    # Single outputs only: the writer splits a node with more, changing its energy.
+    for seed in range(30):
+        document = _random_circuit(seed, single_output=True)
+        written = Circuitropy.from_json(document).update_entropy(gpu=False)
+        read = _round_trip(document, tmp_path).update_entropy(gpu=False)
+        assert read == pytest.approx(written, abs=1e-9), seed
 
 
 @pytest.mark.parametrize(

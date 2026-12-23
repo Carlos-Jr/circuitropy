@@ -1,5 +1,5 @@
 from .abc_integration import abc_available, abc_trajectory, run_abc
-from .apply_methods import DEPTH_ORIENTED, ENERGY_ORIENTED
+from .apply_methods import DEPTH_ORIENTED, ENERGY_ORIENTED, MAJORITY
 from .circuitropy import Circuitropy
 from .passes import (
     OptimizationContext,
@@ -12,11 +12,12 @@ from .passes import (
 )
 from .schema import SCHEMA_NAME, SCHEMA_VERSION, SchemaError
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "DEPTH_ORIENTED",
     "ENERGY_ORIENTED",
+    "MAJORITY",
     "SCHEMA_NAME",
     "SCHEMA_VERSION",
     "Circuitropy",

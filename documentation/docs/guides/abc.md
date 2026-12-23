@@ -67,6 +67,9 @@ report = pipeline.run(circuit, context)
   (`write_verilog` → `read_verilog`), preceded by `strash`. Multi-output
   EO/DO nodes are expanded into single-output assigns in that export, so
   running ABC *after* EO changes the structure EO produced.
+- ABC works on AND/inverter graphs, so majority and XOR nodes come back from it
+  decomposed into 2-input ANDs, which erase more. Follow it with the `majority`
+  pass to recover them: see [Majority Recognition](majority.md).
 - `resyn` and `resyn2` work with every ABC build. Other script aliases come from
   ABC's `abc.rc`; if your build does not load it, spell out the underlying
   commands.

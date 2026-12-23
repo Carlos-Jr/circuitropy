@@ -56,6 +56,67 @@ def test_the_random_circuits_cover_the_interesting_cases() -> None:
     assert any(len(node["fanout"]) == 3 for node in nodes)
     assert any(len(node["fanin"]) > len({tuple(ref) for ref in node["fanin"]}) for node in nodes)
     assert any(len(overview["pis"]) > 6 for overview in CIRCUITS)  # more than one word
+    assert any(
+        _repeats_a_literal(node, fo) for node in nodes for fo in node["fanout"] if fo["op"] == "M"
+    )
+
+
+def _repeats_a_literal(node: dict, fo: dict) -> bool:
+    """Whether one fanout output lists a signal twice with the same polarity."""
+    literals = [
+        (tuple(node["fanin"][i]), inv) for i, inv in zip(fo["input"], fo["invert"], strict=True)
+    ]
+    return len(literals) > len(set(literals))
+
+
+# Literals are letters, one signal each, and ``~`` negates.
+MAJORITIES = [
+    ("a b c", 2.0),
+    ("a b c d e", 4.0),
+    ("a a b", 0.0),
+    ("a a a b c", 0.0),
+    ("a ~a b", 0.0),
+    ("a a b c d", 3.0),
+]
+
+
+def _majority(literals: str) -> dict:
+    """One majority gate over as many primary inputs as it names."""
+    names = [literal.lstrip("~") for literal in literals.split()]
+    signals = list(dict.fromkeys(names))
+    pis = list(range(len(signals)))
+    fanout = {
+        "input": [signals.index(name) for name in names],
+        "invert": [int(literal.startswith("~")) for literal in literals.split()],
+        "op": "M",
+    }
+    node = {
+        "id": len(pis),
+        "fanin": [[pi, 0] for pi in pis],
+        "fanout": [fanout],
+        "level": 1,
+        "suport": pis,
+    }
+    return {"file_name": "majority.v", "pis": pis, "pos": [len(pis)], "nodes": [node]}
+
+
+def _check_majority(literals: str, bits: float, mode: str) -> None:
+    overview = _majority(literals)
+    response = shared_server().simulate(overview, mode=mode, per_gate=True)
+    assert _close(response["total_entropy"], bits)
+    assert _close(energies(overview)[len(overview["pis"])], bits)
+
+
+@pytest.mark.parametrize(("literals", "bits"), MAJORITIES)
+def test_majority_energies_by_hand(literals: str, bits: float) -> None:
+    _check_majority(literals, bits, "cpu")
+
+
+@pytest.mark.parametrize(("literals", "bits"), MAJORITIES)
+def test_majority_energies_by_hand_on_the_gpu(
+    gpu_adapter: None, literals: str, bits: float
+) -> None:
+    _check_majority(literals, bits, "gpu")
 
 
 @pytest.mark.parametrize("mode", ["auto", "cpu", "full", "chunk"])

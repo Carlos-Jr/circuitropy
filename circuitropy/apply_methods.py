@@ -13,10 +13,13 @@ from .generate_overview import _state_overview
 from .optimization_methods import (
     DEPTH_ORIENTED,
     ENERGY_ORIENTED,
+    MAJORITY,
     apply_depth_oriented,
     apply_energy_oriented,
+    apply_majority,
 )
 from .optimization_methods.eo_do_rs_bridge import RustBinaryUnavailable, run_transform
+from .update_entropy import _energy_by_gate, _simulate_per_gate
 
 Overview = dict[str, Any]
 Transformation = Callable[[Overview], Overview]
@@ -39,10 +42,42 @@ def _normalize_method(method: object) -> str:
     return normalized.strip().lower()
 
 
+def _majority(
+    overview: Overview,
+    *,
+    max_inputs: int = 3,
+    xor: bool = True,
+    objective: str = "energy",
+    gpu: bool | None = None,
+) -> Overview:
+    """Majority recognition with energies measured by the simulator."""
+    return apply_majority(
+        overview,
+        max_inputs=max_inputs,
+        xor=xor,
+        objective=objective,
+        energies=lambda augmented: _energy_by_gate(_simulate_per_gate(augmented, gpu)),
+    )
+
+
 METHOD_REGISTRY: dict[str, Transformation] = {
     DEPTH_ORIENTED: apply_depth_oriented,
     ENERGY_ORIENTED: apply_energy_oriented,
+    MAJORITY: _majority,
 }
+
+# The options of the methods that take any.
+_METHOD_OPTIONS: dict[str, frozenset[str]] = {
+    MAJORITY: frozenset({"max_inputs", "xor", "objective", "gpu"}),
+}
+
+
+def _check_option_names(method_key: str, options: dict[str, Any]) -> None:
+    unknown = options.keys() - _METHOD_OPTIONS.get(method_key, frozenset())
+    if unknown:
+        raise TypeError(
+            f"Method {method_key!r} does not accept the option(s): {', '.join(sorted(unknown))}"
+        )
 
 
 def _resolve_backend() -> str:
@@ -77,12 +112,14 @@ def _transform_overview(method_key: str, overview: Overview) -> Overview:
     return METHOD_REGISTRY[method_key](deepcopy(overview))
 
 
-def apply(self, method: object):
+def apply(self, method: object, **options: Any):
     """Rewire this circuit with a registered optimization method and return it.
 
-    ``method`` is ``DEPTH_ORIENTED`` or ``ENERGY_ORIENTED``. Any previously
-    computed entropy is discarded. Use ``circuit.copy().apply(...)`` to keep the
-    original.
+    ``method`` is ``DEPTH_ORIENTED``, ``ENERGY_ORIENTED`` or ``MAJORITY``. Only
+    the last one takes options: ``max_inputs`` (3, 5 or 7), ``xor``,
+    ``objective`` (``"energy"`` or ``"gates"``) and ``gpu``, as in
+    ``update_entropy``. Any previously computed entropy is discarded. Use
+    ``circuit.copy().apply(...)`` to keep the original.
     """
 
     if not self.node:
@@ -97,7 +134,12 @@ def apply(self, method: object):
             f"Unknown apply method {method!r}. Available methods: {available}"
         )
 
-    transformed = _transform_overview(method_key, _state_overview(self))
+    _check_option_names(method_key, options)
+
+    if method_key == MAJORITY:
+        transformed = _majority(_state_overview(self), **options)
+    else:
+        transformed = _transform_overview(method_key, _state_overview(self))
 
     self.file_name = str(transformed["file_name"])
     self.pi = list(transformed["pis"])
@@ -111,6 +153,7 @@ def apply(self, method: object):
 __all__ = [
     "DEPTH_ORIENTED",
     "ENERGY_ORIENTED",
+    "MAJORITY",
     "METHOD_REGISTRY",
     "apply",
 ]

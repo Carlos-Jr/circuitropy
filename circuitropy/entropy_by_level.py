@@ -180,7 +180,8 @@ def plot_entropy_by_level(
         (not restricted by ``level_window``).
     """
     try:
-        import matplotlib.pyplot as plt
+        # Not pyplot: it looks for a window system, and this only writes files.
+        from matplotlib.figure import Figure
     except ImportError as exc:
         raise ImportError(
             "matplotlib is required for entropy plots. Install it with: pip install matplotlib"
@@ -216,7 +217,8 @@ def plot_entropy_by_level(
         for level in levels
     ]
 
-    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
+    fig = Figure(figsize=figsize, dpi=dpi)
+    ax = fig.subplots()
 
     if kind == "bar":
         ax.bar(
@@ -295,6 +297,5 @@ def plot_entropy_by_level(
 
     fig.tight_layout()
     fig.savefig(output_path, bbox_inches="tight")
-    plt.close(fig)
 
     return stats

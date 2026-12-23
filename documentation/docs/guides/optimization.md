@@ -4,7 +4,7 @@
 The available methods are exported by the package:
 
 ```python
-from circuitropy import DEPTH_ORIENTED, ENERGY_ORIENTED, Circuitropy
+from circuitropy import DEPTH_ORIENTED, ENERGY_ORIENTED, MAJORITY, Circuitropy
 ```
 
 ## Methods
@@ -13,8 +13,13 @@ from circuitropy import DEPTH_ORIENTED, ENERGY_ORIENTED, Circuitropy
 |---|---|---|
 | `ENERGY_ORIENTED` | Energy-oriented (EO) | Maximize energy reduction, allowing circuit depth to increase. |
 | `DEPTH_ORIENTED` | Depth-oriented / Delay-oriented (DO) | Reduce energy while preserving the original circuit depth. |
+| `MAJORITY` | Majority recognition | Turn groups of AND/OR gates back into the majority and XOR gates they compute, when that saves energy. |
 
-The implemented methods are based on the EO and DO algorithms described in:
+The rest of this page is about EO and DO. `MAJORITY` works differently, takes
+options of its own and is best applied before them: see
+[Majority Recognition](majority.md).
+
+EO and DO are based on the algorithms described in:
 
 CHAVES, Jeferson F. et al. Enhancing fundamental energy limits of
 field-coupled nanocomputing circuits. In: 2018 IEEE International Symposium on

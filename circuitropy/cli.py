@@ -6,7 +6,7 @@ Subcommands
 -----------
 - ``analyze``    metrics (and optional entropy) of one netlist
 - ``compare``    side-by-side metrics of two netlists
-- ``optimize``   apply EO/DO, an ABC script or a pipeline config
+- ``optimize``   apply EO/DO, majority recognition, an ABC script or a pipeline config
 - ``batch``      sweep a directory of netlists into a CSV report
 - ``visualize``  render the circuit DAG or its energy-by-level profile
 - ``doctor``     diagnose the local installation and its backends
@@ -577,12 +577,12 @@ def build_parser() -> argparse.ArgumentParser:
     compare.set_defaults(func=cmd_compare)
 
     optimize = subparsers.add_parser(
-        "optimize", help="Optimize a netlist with EO/DO, ABC or a pipeline config."
+        "optimize", help="Optimize a netlist with EO/DO, majority, ABC or a pipeline config."
     )
     optimize.add_argument("input")
     optimize.add_argument(
         "--method",
-        choices=("eo", "do", "energy_oriented", "depth_oriented"),
+        choices=("eo", "do", "energy_oriented", "depth_oriented", "majority", "maj"),
         default="eo",
         help="Built-in method (default: eo).",
     )

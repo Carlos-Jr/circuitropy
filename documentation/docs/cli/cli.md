@@ -50,6 +50,9 @@ Apply an optimization and print the trajectory (one row per step):
 circuitropy optimize circuit.v --method eo -o optimized.json
 circuitropy optimize circuit.v --method do --entropy
 
+# Turn AND/OR gates back into majority and XOR gates
+circuitropy optimize circuit.v --method majority --entropy -o recognised.json
+
 # ABC backend: measure after each script step
 circuitropy optimize circuit.aig --backend abc --script "balance; rewrite; balance" --entropy
 

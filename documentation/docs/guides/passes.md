@@ -9,6 +9,7 @@ and a `Pipeline` to chain them with per-step measurement.
 |---|---|
 | `energy_oriented` (alias `eo`) | EO restructuring via `apply()` |
 | `depth_oriented` (alias `do`) | DO restructuring via `apply()` |
+| `majority` (alias `maj`) | [Majority recognition](majority.md) via `apply()` (options: `max_inputs`, `xor`, `objective`) |
 | `abc` | Run an ABC script (option: `script`) |
 | `validate_schema` (alias `validate`) | Fail the pipeline if the circuit breaks the schema |
 

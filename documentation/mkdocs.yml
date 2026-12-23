@@ -41,6 +41,7 @@ nav:
       - JSON Schema: guides/schema.md
       - DAG Visualization: guides/visualization.md
       - Apply Optimizations: guides/optimization.md
+      - Majority Recognition: guides/majority.md
       - Passes & Pipelines: guides/passes.md
       - ABC Integration: guides/abc.md
       - Shannon Entropy: guides/entropy.md

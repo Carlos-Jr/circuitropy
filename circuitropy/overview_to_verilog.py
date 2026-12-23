@@ -6,6 +6,9 @@ from typing import Any
 
 from .generate_overview import _state_overview
 
+# A majority of 19 is 92378 products; each two more operands multiply that by 4.
+_MAX_MAJORITY_INPUTS = 19
+
 
 def _require_int_list(field_name: str, values: object) -> list[int]:
     if not isinstance(values, list):
@@ -196,6 +199,12 @@ def _fanout_expr(
     if op in ("&", "|", "^"):
         return _join_terms(terms, op)
     if op == "M":
+        if len(terms) > _MAX_MAJORITY_INPUTS:
+            raise ValueError(
+                f"Node {node_id} fanout[{fanout_idx}] is a majority of {len(terms)} inputs: "
+                f"at most {_MAX_MAJORITY_INPUTS} can be written, because the sum of products "
+                "grows exponentially with the number of inputs"
+            )
         return _majority_expr(terms)
     raise ValueError(f"Unsupported node operator for id {node_id} fanout[{fanout_idx}]: {op}")
 
@@ -208,8 +217,8 @@ def write_verilog(
     """Write the circuit as a structural Verilog module.
 
     Every node output becomes a wire with one ``assign``, and a majority is
-    expanded into a sum of products. ``module_name`` defaults to the circuit's
-    file name without its extension.
+    expanded into a sum of products, which limits it to 19 inputs.
+    ``module_name`` defaults to the circuit's file name without its extension.
     """
     overview = _state_overview(self)
     pis = _require_int_list("pis", overview["pis"])
