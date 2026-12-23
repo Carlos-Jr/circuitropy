@@ -6,6 +6,9 @@ from typing import Any
 _PLAIN_SIGNAL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
 _ESCAPED_SIGNAL_RE = re.compile(r"\\[^\s]+\Z")
 _BINARY_CONST_RE = re.compile(r"([0-9]+)'[bB]([01xXzZ]+)\Z")
+_ESCAPED_NAME_RE = re.compile(r"\\\S+")
+# A range such as [0:0] or [W:W]: both ends read the same, so it is one bit wide.
+_ONE_BIT_RANGE_RE = re.compile(r"\[\s*([^][:]+?)\s*:\s*\1\s*\]")
 _EXPR_TOKEN_RE = re.compile(
     r"""\s*(
         ~|\&|\||\(|\)|
@@ -47,9 +50,14 @@ def _parse_const_token(token: str) -> int:
 def parse_signal_list(decl_line: str) -> list[str]:
     """Return the names in a declaration: ``input pi0, pi1;`` gives ``['pi0', 'pi1']``.
 
-    The list may span several lines before the ``;``.
+    The list may span several lines before the ``;``. Buses and arrays are
+    refused: only a range with two identical ends, such as ``[0:0]``, is read.
     """
     decl_line = decl_line.strip()
+    # Brackets inside an escaped name such as \a[3] are part of the name.
+    plain = _ESCAPED_NAME_RE.sub("", decl_line)
+    if "[" in _ONE_BIT_RANGE_RE.sub("", plain):
+        raise ValueError(f"Buses are not supported: {' '.join(decl_line.split())}")
     decl_line = re.sub(r"^(input|output|wire)\b", "", decl_line).strip()
     decl_line = decl_line.rstrip(" ;")
     names = [s.strip() for s in decl_line.replace("\n", " ").split(",")]
@@ -73,6 +81,24 @@ def parse_signal_list(decl_line: str) -> list[str]:
     return out
 
 
+def _declared(text: str, keyword: str) -> list[str]:
+    """Names in every ``keyword`` declaration of ``text``.
+
+    A declaration ends at ``;``, or in an ANSI port header such as
+    ``(input a, b, output y)`` at ``)`` or at the next direction.
+    """
+    # The keyword may touch its range, as in input[3:0], but it is not one when
+    # it is part of a name such as \wire[0].
+    start = rf"(?<![^\s();,]){keyword}(?=[\s\[\\])"
+    next_direction = r"(?<![^\s,])(?:input|output|inout)(?=[\s\[\\])"
+    # Escaped names are taken whole: they may hold ")" or ";".
+    body = rf"(?:(?!{next_direction})(?:\\\S+|[^;)\\]))+"
+    names: list[str] = []
+    for match in re.finditer(rf"{start}({body})", text):
+        names.extend(parse_signal_list(f"{keyword} {match.group(1)};"))
+    return names
+
+
 def parse_verilog(text: str):
     """Parse the supported Verilog subset.
 
@@ -83,17 +109,9 @@ def parse_verilog(text: str):
     """
     text = _strip_comments(text)
 
-    inputs: list[str] = []
-    for m_in in re.finditer(r"\binput\b\s+([^;]+);", text, re.MULTILINE | re.DOTALL):
-        inputs.extend(parse_signal_list("input " + m_in.group(1) + ";"))
-
-    outputs: list[str] = []
-    for m_out in re.finditer(r"\boutput\b\s+([^;]+);", text, re.MULTILINE | re.DOTALL):
-        outputs.extend(parse_signal_list("output " + m_out.group(1) + ";"))
-
-    wires: list[str] = []
-    for m_w in re.finditer(r"\bwire\b\s+([^;]+);", text, re.MULTILINE | re.DOTALL):
-        wires.extend(parse_signal_list("wire " + m_w.group(1) + ";"))
+    inputs = _declared(text, "input")
+    outputs = _declared(text, "output")
+    wires = _declared(text, "wire")
 
     assigns: list[tuple[str, str]] = []
     for m_a in re.finditer(r"\bassign\b\s+(.+?)\s*=\s*([^;]+);", text, re.MULTILINE | re.DOTALL):

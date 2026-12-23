@@ -54,6 +54,37 @@ class SchemaError(ValueError):
         )
 
 
+def _is_int(value: object) -> bool:
+    """True for an integer. JSON ``true`` is not one, though ``bool`` is in Python."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _non_ints(values: Any) -> list[Any]:
+    """The items of ``values`` that are not integers."""
+    return [value for value in values if not _is_int(value)]
+
+
+def _plainly_typed(node: Any) -> bool:
+    """Quick test that passes every well-typed node, so large circuits stay fast.
+
+    A False answer is not an error: the node then gets a value-by-value check.
+    """
+    numbers = [node["id"], node["level"], *node["suport"]]
+    for ref in node["fanin"]:
+        if type(ref) is not list:
+            return False
+        numbers += ref
+    for entry in node["fanout"]:
+        if type(entry) is not dict or type(entry.get("op")) is not str:
+            return False
+        inputs, inverts = entry.get("input"), entry.get("invert")
+        if type(inputs) is not list or type(inverts) is not list:
+            return False
+        numbers += inputs
+        numbers += inverts
+    return set(map(type, numbers)) == {int}
+
+
 def detect_version(document: dict[str, Any]) -> int:
     """Return the schema version of a document (legacy documents are 0 or 1)."""
 
@@ -66,7 +97,7 @@ def detect_version(document: dict[str, Any]) -> int:
             return 0
         return 1
     version = document.get("schema_version")
-    if not isinstance(version, int):
+    if isinstance(version, bool) or not isinstance(version, int):
         raise SchemaError([f"schema_version must be an integer (got {version!r})"])
     return version
 
@@ -160,6 +191,8 @@ def collect_errors(document: dict[str, Any]) -> list[str]:
     Accepts both legacy (bare overview) and current (enveloped) documents.
     """
 
+    if not isinstance(document, dict):
+        return ["Top-level JSON value must be an object"]
     errors: list[str] = []
     version = None
     try:
@@ -168,7 +201,10 @@ def collect_errors(document: dict[str, Any]) -> list[str]:
         errors.extend(exc.errors)
 
     if version == 0:
-        document = _upgrade_v0_overview(document)
+        try:
+            document = _upgrade_v0_overview(document)
+        except SchemaError as exc:
+            return errors + exc.errors
 
     if version == SCHEMA_VERSION:
         if document.get("schema") != SCHEMA_NAME:
@@ -190,6 +226,10 @@ def collect_errors(document: dict[str, Any]) -> list[str]:
     errors.extend(_validate_overview_shape(document))
     if errors:
         return errors
+    # The checks below hash and compare these values, so their types come first.
+    errors.extend(_validate_overview_types(cast(OverviewDict, document)))
+    if errors:
+        return errors
     errors.extend(_validate_overview_semantics(cast(OverviewDict, document)))
     return errors
 
@@ -205,15 +245,28 @@ def _upgrade_v0_overview(document: dict[str, Any]) -> dict[str, Any]:
 
     upgraded = dict(document)
     nodes = []
-    for node in document.get("nodes", []):
+    if not isinstance(document.get("nodes", []), list):
+        return upgraded  # The shape check reports it.
+    for position, node in enumerate(document.get("nodes", [])):
         if not isinstance(node, dict) or "fanout" in node or "op" not in node:
             nodes.append(node)
             continue
+        fanin = node.get("fanin", [])
+        if not isinstance(fanin, list) or not all(
+            isinstance(ref, (list, tuple))
+            and len(ref) == 2
+            and _is_int(ref[0])
+            and isinstance(ref[1], int)  # true/false have always been accepted here
+            for ref in fanin
+        ):
+            raise SchemaError(
+                [f"nodes[{position}]: fanin must be a list of [source_id, invert] integer pairs"]
+            )
         fanin_refs: list[list[int]] = []
         ref_to_index: dict[int, int] = {}
         inputs: list[int] = []
         inverts: list[int] = []
-        for source_id, invert in node.get("fanin", []):
+        for source_id, invert in fanin:
             index = ref_to_index.get(source_id)
             if index is None:
                 index = len(fanin_refs)
@@ -264,6 +317,44 @@ def _validate_overview_shape(document: dict[str, Any]) -> list[str]:
         for key in ("fanin", "fanout", "suport"):
             if key in node and not isinstance(node[key], list):
                 errors.append(f"nodes[{position}]: {key} must be a list")
+    return errors
+
+
+def _validate_overview_types(overview: OverviewDict) -> list[str]:
+    """Wrong value types inside nodes of an otherwise well-shaped overview.
+
+    Wrong containers (a fanin that is not a pair, an entry that is not an
+    object) are left to the semantic checks, which cope with them.
+    """
+    errors: list[str] = []
+
+    def report(position: int, message: str, value: object) -> None:
+        errors.append(f"nodes[{position}]: {message} (got {value!r})")
+
+    for position, node in enumerate(overview["nodes"]):
+        if _plainly_typed(node):
+            continue
+        if not _is_int(node["id"]):
+            report(position, "id must be an integer", node["id"])
+        if not _is_int(node["level"]):
+            report(position, "level must be an integer >= 1", node["level"])
+        for value in _non_ints(node["suport"]):
+            report(position, "suport entries must be integers", value)
+        for ref in node["fanin"]:
+            if isinstance(ref, (list, tuple)) and len(ref) == 2 and _non_ints(ref):
+                report(position, "fanin entries must hold integers", ref)
+        for entry in node["fanout"]:
+            if not isinstance(entry, dict):
+                continue
+            if not isinstance(entry.get("op"), str):
+                report(position, "unsupported op", entry.get("op"))
+            inputs, inverts = entry.get("input"), entry.get("invert")
+            if isinstance(inputs, list):
+                for value in _non_ints(inputs):
+                    report(position, "input indexes must be integers", value)
+            if isinstance(inverts, list):
+                for value in _non_ints(inverts):
+                    report(position, "invert flags must be 0 or 1", value)
     return errors
 
 
