@@ -90,9 +90,7 @@ def energies(overview: dict) -> dict[int, float]:
 def random_overview(rng: random.Random, max_pis: int = 9, max_gates: int = 12) -> dict:
     """A small circuit with every operator, inversions and multi-output nodes.
 
-    Fanins may repeat and operands may cancel out. A majority never lists one
-    signal twice with the same polarity: the simulator documents that it may
-    then count an operand that cannot change the result.
+    Fanins may repeat and operands may cancel out.
     """
     pis = list(range(rng.randint(1, max_pis)))
     level = dict.fromkeys(pis, 0)
@@ -101,17 +99,14 @@ def random_overview(rng: random.Random, max_pis: int = 9, max_gates: int = 12) -
     nodes = []
     for gate in range(len(pis), len(pis) + rng.randint(1, max_gates)):
         fanin = [rng.choice(signals[-8:]) for _ in range(rng.randint(1, 4))]
-        first = {signal: i for i, signal in reversed(list(enumerate(fanin)))}
-        literals = [(i, inv) for i in first.values() for inv in (0, 1)]
         fanout = []
         for _ in range(rng.choice([1, 1, 2, 3])):
             op = rng.choice("&|^M-")
             if op == "M":
-                size = rng.choice([s for s in (1, 3, 5) if s <= len(literals)])
-                chosen = rng.sample(literals, size)
+                size = rng.choice((1, 3, 5))
             else:
                 size = 1 if op == "-" else rng.randint(1, 4)
-                chosen = [(rng.randrange(len(fanin)), rng.randint(0, 1)) for _ in range(size)]
+            chosen = [(rng.randrange(len(fanin)), rng.randint(0, 1)) for _ in range(size)]
             fanout.append(
                 {"input": [i for i, _ in chosen], "invert": [v for _, v in chosen], "op": op}
             )

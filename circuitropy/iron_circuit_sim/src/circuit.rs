@@ -132,12 +132,10 @@ impl FaninJoint {
 /// `anchor & ~anchor`. Every operand is then dead, the joint is empty, and the
 /// gate reports `H(in) = H(out) = 0`.
 ///
-/// Exact for `-`, `&`, `|` and `^`. Majority is analyzed as the threshold
-/// function it is — an operand is dead when its net weight (positives minus
-/// negatives) is zero, or when the threshold is out of reach either way — which
-/// is exact unless the same signal repeats with the same polarity, where one
-/// weight can dominate the threshold on its own. That case keeps the operand,
-/// i.e. it falls back to the plain `H(inputs)` rather than guessing.
+/// Exact for every op. Majority is analyzed as the threshold function it is: an
+/// operand is read when flipping it can move the weighted sum across the
+/// threshold, where its weight is its positive minus its negated repetitions.
+/// So `M(a, a, b)` reads `a` alone.
 pub fn fanin_joint_map(fanin: &[(u32, u32)], fanout: &[FanoutEntry]) -> FaninJoint {
     // Fanin position → position of the first fanin carrying the same signal.
     let mut signal_of: Vec<usize> = (0..fanin.len()).collect();
@@ -227,13 +225,39 @@ fn mark_live_signals(fo: &FanoutEntry, operands: &[usize], live: &mut [bool]) {
             if lowest >= threshold || highest < threshold {
                 return;
             }
+            // With unit weights, a non-constant threshold reads every operand
+            // left: the case of every majority without repeated signals.
+            let unit_weights = weight.iter().all(|w| w.abs() <= 1);
             for (sig, &w) in weight.iter().enumerate() {
-                if w != 0 {
+                if w != 0 && (unit_weights || flips_majority(&weight, sig, base, threshold)) {
                     live[sig] = true;
                 }
             }
         }
     }
+}
+
+/// Whether some assignment of the other signals lets `sig` decide
+/// `base + sum(weight * signal) >= threshold`.
+fn flips_majority(weight: &[i64], sig: usize, base: i64, threshold: i64) -> bool {
+    // `reachable[s]`: the other signals can make the sum `s`. Every negative
+    // weight is paid for in `base`, so sums stay between 0 and the literal
+    // count, which `2 * threshold` covers.
+    let mut reachable = vec![false; 2 * threshold as usize + 1];
+    reachable[base as usize] = true;
+    for (other, &w) in weight.iter().enumerate() {
+        if other == sig || w == 0 {
+            continue;
+        }
+        let before = reachable.clone();
+        for (s, _) in before.iter().enumerate().filter(|(_, &was)| was) {
+            reachable[(s as i64 + w) as usize] = true;
+        }
+    }
+    let w = weight[sig];
+    (0i64..)
+        .zip(&reachable)
+        .any(|(s, &can)| can && (s >= threshold) != (s + w >= threshold))
 }
 
 #[derive(Debug)]
@@ -790,6 +814,20 @@ mod tests {
     }
 
     #[test]
+    fn joint_map_weighs_signals_a_majority_repeats() {
+        let read = |literals: &[(usize, bool)]| read_signals(&[fanout_entry("M", literals)], 4);
+        let (a, b, c, d) = ((0, false), (1, false), (2, false), (3, false));
+        let not_a = (0, true);
+        // `a` alone reaches the threshold, and without it the others cannot.
+        assert_eq!(read(&[a, a, b]), vec![0]);
+        assert_eq!(read(&[a, a, a, b, c]), vec![0]);
+        assert_eq!(read(&[not_a, not_a, b]), vec![0]);
+        // A heavy operand that still leaves the others a say.
+        assert_eq!(read(&[a, a, b, c, d]), vec![0, 1, 2, 3]);
+        assert_eq!(read(&[not_a, not_a, b, c, d]), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
     fn joint_map_matches_brute_force_over_small_fanouts() {
         // Every op, every polarity and every (repeated) operand choice on up to
         // 3 fanins, checked against explicit functional dependence.
@@ -798,7 +836,7 @@ mod tests {
             for op in ops {
                 let arities: &[usize] = match op {
                     "-" => &[1],
-                    "M" => &[1, 3],
+                    "M" => &[1, 3, 5],
                     _ => &[1, 2, 3],
                 };
                 for &k in arities {
@@ -814,19 +852,7 @@ mod tests {
                         let fanout = [fanout_entry(op, &literals)];
                         let got = read_signals(&fanout, n_fanin);
                         let want = ref_read_fanin(&fanout, n_fanin);
-                        // Majority may over-report when one operand repeats
-                        // with the same polarity; it never under-reports.
-                        if op == "M" {
-                            assert!(
-                                want.iter().all(|i| got.contains(i)),
-                                "majority dropped an operand it reads: {:?} got {:?} want {:?}",
-                                literals,
-                                got,
-                                want
-                            );
-                        } else {
-                            assert_eq!(got, want, "op={} literals={:?}", op, literals);
-                        }
+                        assert_eq!(got, want, "op={} literals={:?}", op, literals);
                     }
                 }
             }
