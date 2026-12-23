@@ -1,9 +1,9 @@
 """Extensible optimization-pass registry and pipeline.
 
-A *pass* transforms a circuit and reports the resulting metrics. The two
-built-in transformations (energy-oriented and depth-oriented) are exposed as
-passes, and external tools (e.g. ABC) or user code can register additional
-ones::
+A *pass* transforms a circuit and reports the resulting metrics. The built-in
+transformations (energy-oriented, depth-oriented and majority recognition) are
+exposed as passes, and external tools (e.g. ABC) or user code can register
+additional ones::
 
     from circuitropy.passes import Pipeline, register_pass
 
@@ -29,6 +29,8 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+from .optimization_methods.majority import MAJORITY, check_options
 
 if TYPE_CHECKING:
     from .circuitropy import Circuitropy
@@ -152,6 +154,27 @@ class DepthOrientedPass(CircuitPass):
         return circuit.copy().apply(DEPTH_ORIENTED)
 
 
+class MajorityPass(CircuitPass):
+    """Restore majority and XOR gates via ``Circuitropy.apply``."""
+
+    name = MAJORITY
+
+    def __init__(self, max_inputs: int = 3, xor: bool = True, objective: str = "energy"):
+        check_options(max_inputs, xor, objective)
+        self.max_inputs = max_inputs
+        self.xor = xor
+        self.objective = objective
+
+    def transform(self, circuit, context):
+        return circuit.copy().apply(
+            MAJORITY,
+            max_inputs=self.max_inputs,
+            xor=self.xor,
+            objective=self.objective,
+            gpu=context.gpu,
+        )
+
+
 class AbcPass(CircuitPass):
     """Run an ABC script over the circuit (requires the ``abc`` binary)."""
 
@@ -186,6 +209,7 @@ _ALIASES = {
     "energy-oriented": "energy_oriented",
     "do": "depth_oriented",
     "depth-oriented": "depth_oriented",
+    "maj": "majority",
     "validate": "validate_schema",
 }
 
@@ -213,6 +237,7 @@ def get_pass(name: str, **options: Any) -> OptimizationPass:
 
 register_pass("energy_oriented", EnergyOrientedPass)
 register_pass("depth_oriented", DepthOrientedPass)
+register_pass("majority", MajorityPass)
 register_pass("abc", AbcPass)
 register_pass("validate_schema", ValidateSchemaPass)
 
@@ -360,6 +385,7 @@ __all__ = [
     "CircuitPass",
     "DepthOrientedPass",
     "EnergyOrientedPass",
+    "MajorityPass",
     "OptimizationContext",
     "OptimizationPass",
     "OptimizationResult",

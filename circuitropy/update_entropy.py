@@ -280,6 +280,15 @@ def update_entropy(
     return self.entropy
 
 
+def _simulate_per_gate(overview: dict[str, Any], gpu: bool | None) -> dict[str, Any]:
+    """Server response for ``overview`` with the entropies of every gate."""
+    return shared_server().simulate(overview, mode=_server_mode(gpu), per_gate=True)
+
+
+def _energy_by_gate(response: dict[str, Any]) -> dict[int, float]:
+    return {int(node["gate"]): float(node["energy"]) for node in response["nodes"]}
+
+
 def gate_energies(self, detailed: bool = False, gpu: bool | None = None):
     """Simulate once and return H(input_joint) - H(output_joint) for every gate.
 
@@ -308,9 +317,7 @@ def gate_energies(self, detailed: bool = False, gpu: bool | None = None):
             "Circuit has no nodes. Run generate_overview() before gate_energies()."
         )
 
-    response = shared_server().simulate(
-        _state_overview(self), mode=_server_mode(gpu), per_gate=True
-    )
+    response = _simulate_per_gate(_state_overview(self), gpu)
     self.entropy = float(response["total_entropy"])
 
     if detailed:
@@ -325,7 +332,7 @@ def gate_energies(self, detailed: bool = False, gpu: bool | None = None):
             }
             for node in response["nodes"]
         }
-    return {int(node["gate"]): float(node["energy"]) for node in response["nodes"]}
+    return _energy_by_gate(response)
 
 
 def incremental(self, threads: int | None = None):
