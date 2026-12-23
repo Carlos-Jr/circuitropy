@@ -1,3 +1,5 @@
+"""Export of circuit overviews as structural Verilog."""
+
 import re
 from itertools import combinations
 from typing import Any
@@ -16,11 +18,18 @@ def _require_int_list(field_name: str, values: object) -> list[int]:
     return out
 
 
+# Keywords a circuit file is likely to be named after.
+_RESERVED_NAMES = frozenset(
+    {"assign", "endmodule", "input", "logic", "module", "output", "reg", "wire"}
+)
+
+
 def _sanitize_module_name(name: str) -> str:
+    """Turn a file name into a valid Verilog identifier."""
     cleaned = re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
     if not cleaned:
         return "GeneratedModule"
-    if cleaned[0].isdigit():
+    if cleaned[0].isdigit() or cleaned in _RESERVED_NAMES:
         return f"m_{cleaned}"
     return cleaned
 
@@ -170,11 +179,11 @@ def _fanout_expr(
     node: dict[str, Any],
     signal_name_by_ref: dict[tuple[int, int], str],
 ) -> str:
-    fanin = node["fanin"]  # type: ignore[index]
-    fanout = node["fanout"][fanout_idx]  # type: ignore[index]
-    input_indices = fanout["input"]  # type: ignore[index]
-    invert_flags = fanout["invert"]  # type: ignore[index]
-    op = fanout["op"]  # type: ignore[index]
+    fanin = node["fanin"]
+    fanout = node["fanout"][fanout_idx]
+    input_indices = fanout["input"]
+    invert_flags = fanout["invert"]
+    op = fanout["op"]
 
     terms = []
     for input_idx, invert_flag in zip(input_indices, invert_flags, strict=False):
@@ -196,6 +205,12 @@ def write_verilog(
     output_path: str,
     module_name: str | None = None,
 ) -> None:
+    """Write the circuit as a structural Verilog module.
+
+    Every node output becomes a wire with one ``assign``, and a majority is
+    expanded into a sum of products. ``module_name`` defaults to the circuit's
+    file name without its extension.
+    """
     overview = _state_overview(self)
     pis = _require_int_list("pis", overview["pis"])
     pos = _require_int_list("pos", overview["pos"])
@@ -212,7 +227,7 @@ def write_verilog(
 
     known_ids = pi_ids | node_ids
     for node_id, node in node_by_id.items():
-        fanin = node["fanin"]  # type: ignore[index]
+        fanin = node["fanin"]
         for fanin_id, output_index in fanin:
             if fanin_id not in known_ids:
                 raise ValueError(f"Node {node_id} references unknown fanin id: {fanin_id}")
@@ -221,7 +236,7 @@ def write_verilog(
                     f"Node {node_id} references primary input {fanin_id} with invalid output index {output_index}"
                 )
             if fanin_id in node_by_id:
-                source_fanout = node_by_id[fanin_id]["fanout"]  # type: ignore[index]
+                source_fanout = node_by_id[fanin_id]["fanout"]
                 if output_index >= len(source_fanout):
                     raise ValueError(
                         f"Node {node_id} references node {fanin_id} output index {output_index}, but that node has only {len(source_fanout)} outputs"
@@ -245,10 +260,10 @@ def write_verilog(
 
     ordered_node_ids = sorted(
         node_by_id,
-        key=lambda current_id: (node_by_id[current_id]["level"], current_id),  # type: ignore[index]
+        key=lambda current_id: (node_by_id[current_id]["level"], current_id),
     )
     for node_id in ordered_node_ids:
-        fanout = node_by_id[node_id]["fanout"]  # type: ignore[index]
+        fanout = node_by_id[node_id]["fanout"]
         for fanout_idx in range(len(fanout)):
             if fanout_idx == 0:
                 signal_name_by_ref[(node_id, fanout_idx)] = f"n{node_id}"
@@ -260,7 +275,7 @@ def write_verilog(
     wire_names = [
         signal_name_by_ref[(node_id, fanout_idx)]
         for node_id in ordered_node_ids
-        for fanout_idx in range(len(node_by_id[node_id]["fanout"]))  # type: ignore[index]
+        for fanout_idx in range(len(node_by_id[node_id]["fanout"]))
     ]
     module_ports = input_ports + output_ports
 
@@ -286,7 +301,7 @@ def write_verilog(
 
     for node_id in ordered_node_ids:
         node = node_by_id[node_id]
-        fanout = node["fanout"]  # type: ignore[index]
+        fanout = node["fanout"]
         for fanout_idx in range(len(fanout)):
             signal_name = signal_name_by_ref[(node_id, fanout_idx)]
             expr = _fanout_expr(node_id, fanout_idx, node, signal_name_by_ref)

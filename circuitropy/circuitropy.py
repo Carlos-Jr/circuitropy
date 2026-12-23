@@ -1,9 +1,9 @@
 from ._init_method import init_circuitropy
 from .apply_methods import apply
-from .circuit_json import from_json, to_json, upgrade_schema, validate_schema
+from .circuit_json import from_json, to_json, upgrade_schema, validate_schema, write_json
 from .copy_methods import copy_circuitropy, deepcopy_dunder
 from .entropy_by_level import entropy_by_level, plot_entropy_by_level
-from .generate_overview import generate_overview, write_json
+from .generate_overview import generate_overview
 from .overview_to_verilog import write_verilog
 from .types import NodeDict
 from .update_entropy import energy_in, gate_energies, incremental, update_entropy
@@ -11,6 +11,13 @@ from .visualize_dag import visualize_dag
 
 
 class Circuitropy:
+    """A combinational circuit and everything that can be done with it.
+
+    Build one from a Verilog netlist with ``Circuitropy("netlist.v")``, from a
+    circuit document with ``Circuitropy.from_json(...)``, or empty and fill
+    ``pi``, ``po`` and ``node`` by hand.
+    """
+
     # Attribute declarations for static type checking; values are set by
     # init_circuitropy / generate_overview / from_json.
     verilog_path: str | None

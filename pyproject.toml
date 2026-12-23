@@ -41,7 +41,6 @@ viz = [
 test = [
   "pytest>=8.3",
   "pytest-cov",
-  "hypothesis",
 ]
 docs = [
   "mkdocs-material>=9.5",
@@ -71,6 +70,7 @@ circuitropy = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-q"
 
 [tool.ruff]

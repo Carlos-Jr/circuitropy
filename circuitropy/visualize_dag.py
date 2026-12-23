@@ -1,3 +1,5 @@
+"""Drawing of circuits as directed acyclic graphs."""
+
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 
@@ -77,9 +79,7 @@ def _gate_label(
     pos: set[int],
 ) -> str:
     role = _node_role(node_id, pis, pos)
-    if role == "input":
-        return f"PI {node_id}"
-    if role == "input_output":
+    if role in ("input", "input_output"):
         return f"PI {node_id}"
     gate = node_kind_by_id.get(node_id, "")
     adjusted_id = node_id - pi_count
@@ -264,8 +264,7 @@ def _long_range_rad(
     orientation: str,
     clearance: float = 0.8,
 ) -> float:
-    """
-    Returns an arc3 curvature (rad) for edges that skip multiple levels so they
+    """Return an arc3 curvature (rad) for edges that skip multiple levels, so they
     route above or below the intermediate-level nodes instead of passing through them.
 
     For arc3, the perpendicular displacement at the midpoint ≈ rad * dist / 2, so
@@ -516,6 +515,53 @@ def _hidden_stub_offset(
     return sign * 0.7
 
 
+def _draw_hidden_stubs(
+    ax,
+    hidden_count: dict[int, int],
+    pos_by_id: dict[int, Point],
+    orientation: str,
+    direction: str,
+    view: tuple[float, float, float, float],
+) -> None:
+    """Draw one dotted arrow per node connected to levels outside the window.
+
+    ``hidden_count`` maps each node to how many such connections it has, which
+    is written at the far end of the arrow. Incoming arrows come from the edge
+    of the drawing where the levels start and outgoing ones go to the other.
+    """
+    x_min, x_max, y_min, y_max = view
+    incoming = direction == "incoming"
+    for node_id, count in hidden_count.items():
+        x, y = pos_by_id[node_id]
+        offset = _hidden_stub_offset(node_id, pos_by_id, orientation, direction)
+        if orientation == "horizontal":
+            side = -1 if incoming else 1
+            near = (x + side * 0.35, y)
+            far = (x_min + 0.4 if incoming else x_max - 0.4, y + offset)
+            text = (far[0] + side * 0.1, far[1] + 0.15)
+            ha, va = ("right" if incoming else "left"), "bottom"
+        else:
+            side = 1 if incoming else -1
+            near = (x, y + side * 0.35)
+            far = (x + offset, y_max - 0.4 if incoming else y_min + 0.4)
+            text = (far[0] + 0.12, far[1] + side * 0.05)
+            ha, va = "left", ("bottom" if incoming else "top")
+        ax.annotate(
+            "",
+            xy=near if incoming else far,
+            xytext=far if incoming else near,
+            arrowprops={
+                "arrowstyle": "->",
+                "linewidth": 1.0,
+                "color": "#7F8C8D",
+                "linestyle": ":",
+                "alpha": 0.75,
+                "connectionstyle": "arc3,rad=0.220",
+            },
+        )
+        ax.text(*text, f"+{count}", fontsize=8, ha=ha, va=va)
+
+
 def _draw_po_stubs(
     ax,
     pos_raw: list[int],
@@ -567,17 +613,20 @@ def visualize_dag(
     figsize: tuple[float, float] = (14.0, 8.0),
     dpi: int = 180,
 ) -> None:
-    """
-    Renderiza o circuito como um grafo direcionado aciclico (DAG) em imagem.
+    """Render the circuit as an image of its directed acyclic graph.
 
-    Args:
-        output_path: Caminho da imagem de saida (ex.: dag.png, dag.svg, dag.pdf).
-        orientation: "horizontal" (niveis da esquerda para direita) ou
-            "vertical" (niveis de cima para baixo).
-        level_window: Faixa de niveis [inicio, fim] para renderizacao parcial.
-            Ex.: [4, 10].
-        figsize: Tamanho da figura em polegadas.
-        dpi: Resolucao da figura.
+    Parameters
+    ----------
+    output_path : str
+        Path of the output image; the extension picks the format
+        (e.g. ``dag.png``, ``dag.svg``, ``dag.pdf``).
+    orientation : str
+        ``"horizontal"`` (levels from left to right) or ``"vertical"`` (levels
+        from top to bottom).
+    level_window : Sequence[int] | None
+        Optional ``[start, end]`` range of levels to draw, e.g. ``[4, 10]``.
+        Connections to nodes outside it are drawn as stubs with their count.
+    figsize, dpi : figure size in inches and resolution.
     """
     try:
         import matplotlib.pyplot as plt
@@ -715,9 +764,8 @@ def visualize_dag(
 
     grouped = _group_by_level(visible_ids, level_by_id)
     layout_graph = _build_layout_graph(visible_ids, visible_edges, level_by_id)
-    pos_by_id, axis_by_level, (x_min, x_max, y_min, y_max) = _build_positions(
-        grouped, orientation, layout_graph
-    )
+    pos_by_id, axis_by_level, view = _build_positions(grouped, orientation, layout_graph)
+    x_min, x_max, y_min, y_max = view
     edge_curvature_by_edge = _edge_curvatures(
         visible_edges, level_by_id, pos_by_id, grouped, orientation
     )
@@ -776,80 +824,8 @@ def visualize_dag(
             },
         )
 
-    if orientation == "horizontal":
-        left_stub_x = x_min + 0.4
-        right_stub_x = x_max - 0.4
-        for dst, count in incoming_hidden.items():
-            x1, y1 = pos_by_id[dst]
-            stub_offset = _hidden_stub_offset(dst, pos_by_id, orientation, "incoming")
-            ax.annotate(
-                "",
-                xy=(x1 - 0.35, y1),
-                xytext=(left_stub_x, y1 + stub_offset),
-                arrowprops={
-                    "arrowstyle": "->",
-                    "linewidth": 1.0,
-                    "color": "#7F8C8D",
-                    "linestyle": ":",
-                    "alpha": 0.75,
-                    "connectionstyle": "arc3,rad=0.220",
-                },
-            )
-            ax.text(left_stub_x - 0.1, y1 + stub_offset + 0.15, f"+{count}", fontsize=8, ha="right", va="bottom")
-        for src, count in outgoing_hidden.items():
-            x0, y0 = pos_by_id[src]
-            stub_offset = _hidden_stub_offset(src, pos_by_id, orientation, "outgoing")
-            ax.annotate(
-                "",
-                xy=(right_stub_x, y0 + stub_offset),
-                xytext=(x0 + 0.35, y0),
-                arrowprops={
-                    "arrowstyle": "->",
-                    "linewidth": 1.0,
-                    "color": "#7F8C8D",
-                    "linestyle": ":",
-                    "alpha": 0.75,
-                    "connectionstyle": "arc3,rad=0.220",
-                },
-            )
-            ax.text(right_stub_x + 0.1, y0 + stub_offset + 0.15, f"+{count}", fontsize=8, ha="left", va="bottom")
-    else:
-        top_stub_y = y_max - 0.4
-        bottom_stub_y = y_min + 0.4
-        for dst, count in incoming_hidden.items():
-            x1, y1 = pos_by_id[dst]
-            stub_offset = _hidden_stub_offset(dst, pos_by_id, orientation, "incoming")
-            ax.annotate(
-                "",
-                xy=(x1, y1 + 0.35),
-                xytext=(x1 + stub_offset, top_stub_y),
-                arrowprops={
-                    "arrowstyle": "->",
-                    "linewidth": 1.0,
-                    "color": "#7F8C8D",
-                    "linestyle": ":",
-                    "alpha": 0.75,
-                    "connectionstyle": "arc3,rad=0.220",
-                },
-            )
-            ax.text(x1 + stub_offset + 0.12, top_stub_y + 0.05, f"+{count}", fontsize=8, ha="left", va="bottom")
-        for src, count in outgoing_hidden.items():
-            x0, y0 = pos_by_id[src]
-            stub_offset = _hidden_stub_offset(src, pos_by_id, orientation, "outgoing")
-            ax.annotate(
-                "",
-                xy=(x0 + stub_offset, bottom_stub_y),
-                xytext=(x0, y0 - 0.35),
-                arrowprops={
-                    "arrowstyle": "->",
-                    "linewidth": 1.0,
-                    "color": "#7F8C8D",
-                    "linestyle": ":",
-                    "alpha": 0.75,
-                    "connectionstyle": "arc3,rad=0.220",
-                },
-            )
-            ax.text(x0 + stub_offset + 0.12, bottom_stub_y - 0.05, f"+{count}", fontsize=8, ha="left", va="top")
+    _draw_hidden_stubs(ax, incoming_hidden, pos_by_id, orientation, "incoming", view)
+    _draw_hidden_stubs(ax, outgoing_hidden, pos_by_id, orientation, "outgoing", view)
 
     _draw_po_stubs(ax, pos_raw, visible_ids, pos_by_id, orientation)
 
@@ -892,14 +868,14 @@ def visualize_dag(
     info_lines: list[str] = []
     if hidden_before:
         info_lines.append(
-            f"Niveis ocultos anteriores: {hidden_before[0]}..{hidden_before[-1]}"
+            f"Hidden levels before: {hidden_before[0]}..{hidden_before[-1]}"
         )
     if hidden_after:
         info_lines.append(
-            f"Niveis ocultos posteriores: {hidden_after[0]}..{hidden_after[-1]}"
+            f"Hidden levels after: {hidden_after[0]}..{hidden_after[-1]}"
         )
     if parsed_window is not None:
-        info_lines.append(f"Faixa exibida: {range_start}..{range_end}")
+        info_lines.append(f"Levels shown: {range_start}..{range_end}")
     if info_lines:
         if orientation == "vertical":
             info_x = x_min + 0.25

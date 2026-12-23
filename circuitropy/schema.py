@@ -15,9 +15,9 @@ Version history
     (which ignore unknown JSON keys) keep reading the same files.
 
 The validation implemented here mirrors the structural checks performed by the
-Rust simulators (unique IDs, reference resolution, fanout output indexes,
-level monotonicity and support membership) so problems can be caught in Python
-before a simulation is launched.
+Rust simulator (unique IDs, reference resolution, fanout output indexes, operand
+counts, level monotonicity and support coverage) so problems can be caught in
+Python before a simulation is launched.
 """
 
 from __future__ import annotations
@@ -93,7 +93,8 @@ def make_document(
 def upgrade_document(document: dict[str, Any]) -> CircuitDocument:
     """Upgrade any known schema version to the current one.
 
-    Legacy (version 1) documents are wrapped in the version 2 envelope.
+    Version 0 nodes are first converted to ``fanout`` lists, and legacy
+    (version 0 and 1) documents are then wrapped in the version 2 envelope.
     Already-current documents are returned as a shallow copy. Unknown newer
     versions raise :class:`SchemaError`.
     """
@@ -260,6 +261,9 @@ def _validate_overview_shape(document: dict[str, Any]) -> list[str]:
         for key in _NODE_KEYS:
             if key not in node:
                 errors.append(f"nodes[{position}] is missing required key {key!r}")
+        for key in ("fanin", "fanout", "suport"):
+            if key in node and not isinstance(node[key], list):
+                errors.append(f"nodes[{position}]: {key} must be a list")
     return errors
 
 
@@ -276,6 +280,7 @@ def _validate_overview_semantics(overview: OverviewDict) -> list[str]:
     node_ids: set[int] = set()
     fanout_counts: dict[int, int] = {}
     node_levels: dict[int, int] = {}
+    supports: dict[int, set[int]] = {pi: {pi} for pi in pi_set}
     for position, node in enumerate(nodes):
         node_id = node["id"]
         label = f"nodes[{position}] (id={node_id})"
@@ -286,6 +291,7 @@ def _validate_overview_semantics(overview: OverviewDict) -> list[str]:
             errors.append(f"{label}: node ID collides with a primary input ID")
         fanout_counts[node_id] = len(node["fanout"])
         node_levels[node_id] = node["level"]
+        supports[node_id] = set(node["suport"])
 
     known_ids = pi_set | node_ids
 
@@ -294,6 +300,7 @@ def _validate_overview_semantics(overview: OverviewDict) -> list[str]:
         label = f"nodes[{position}] (id={node_id})"
         fanin = node["fanin"]
         level = node["level"]
+        support = supports[node_id]
 
         if not isinstance(level, int) or level < 1:
             errors.append(f"{label}: level must be an integer >= 1 (got {level!r})")
@@ -333,15 +340,21 @@ def _validate_overview_semantics(overview: OverviewDict) -> list[str]:
                         f"{label}: level {level} is not greater than the level "
                         f"{source_level} of its fanin node {source_id}"
                     )
+            missing = supports[source_id] - support
+            if missing:
+                errors.append(
+                    f"{label}: suport does not contain {sorted(missing)}, which "
+                    f"fanin[{ref_index}] depends on"
+                )
 
         for fanout_index, entry in enumerate(node["fanout"]):
             entry_label = f"{label}: fanout[{fanout_index}]"
-            op = entry.get("op") if isinstance(entry, dict) else None
-            inputs = entry.get("input") if isinstance(entry, dict) else None
-            inverts = entry.get("invert") if isinstance(entry, dict) else None
             if not isinstance(entry, dict):
                 errors.append(f"{entry_label} must be an object")
                 continue
+            op = entry.get("op")
+            inputs = entry.get("input")
+            inverts = entry.get("invert")
             if op not in SUPPORTED_OPS:
                 errors.append(
                     f"{entry_label}: unsupported op {op!r} "
@@ -355,6 +368,14 @@ def _validate_overview_semantics(overview: OverviewDict) -> list[str]:
                     f"{entry_label}: input ({len(inputs)}) and invert "
                     f"({len(inverts)}) must have the same length"
                 )
+            if not inputs:
+                errors.append(f"{entry_label}: must have at least one input")
+            elif op == WIRE_OP and len(inputs) != 1:
+                errors.append(f"{entry_label}: a wire takes exactly one input")
+            elif op == "M" and len(inputs) % 2 == 0:
+                errors.append(f"{entry_label}: a majority takes an odd number of inputs")
+            if any(flag not in (0, 1) for flag in inverts):
+                errors.append(f"{entry_label}: invert flags must be 0 or 1")
             for input_index in inputs:
                 if not isinstance(input_index, int) or not 0 <= input_index < len(fanin):
                     errors.append(
@@ -362,6 +383,8 @@ def _validate_overview_semantics(overview: OverviewDict) -> list[str]:
                         f"range for a fanin of size {len(fanin)}"
                     )
 
+        if len(support) != len(node["suport"]):
+            errors.append(f"{label}: suport contains duplicated IDs")
         for support_id in node["suport"]:
             if support_id not in pi_set:
                 errors.append(

@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Union
 
@@ -56,14 +57,14 @@ def locate_abc() -> Path:
     if override:
         candidate = Path(override).expanduser()
         if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
+            return candidate.resolve()
         raise AbcUnavailable(
             f"{_ENV_BIN}={override!r} does not point to an executable file"
         )
     for name in _BIN_NAMES:
         found = shutil.which(name)
         if found:
-            return Path(found)
+            return Path(found).resolve()
     raise AbcUnavailable(
         "ABC binary not found. Install Berkeley abc (or yosys-abc) and make it "
         f"available on PATH, or set {_ENV_BIN}=/path/to/abc."
@@ -80,16 +81,16 @@ def abc_available() -> bool:
     return True
 
 
-def _read_command(path: Path) -> str:
-    if path.suffix.lower() in {".aig", ".aag"}:
-        return f"read_aiger {path}"
-    return f"read_verilog {path}"
+def _run_abc_commands(commands: Sequence[str], work_dir: Path) -> str:
+    """Run ABC commands inside ``work_dir`` and return what it printed.
 
-
-def _run_abc_commands(commands: str) -> str:
+    File names in the commands are relative to ``work_dir``: ABC splits its
+    command line on spaces, so a full path could break it.
+    """
     binary = locate_abc()
     completed = subprocess.run(
-        [str(binary), "-c", commands],
+        [str(binary), "-c", "; ".join(commands)],
+        cwd=work_dir,
         capture_output=True,
         text=True,
         check=False,
@@ -104,28 +105,59 @@ def _run_abc_commands(commands: str) -> str:
     return output
 
 
-def _materialize_input(circuit: CircuitLike, work_dir: Path) -> Path:
-    """Write a Circuitropy circuit to disk (or pass through an existing file)."""
+def _materialize_input(circuit: CircuitLike, work_dir: Path) -> tuple[str, str]:
+    """Put the input in ``work_dir``.
 
-    if isinstance(circuit, (str, os.PathLike)):
-        path = Path(circuit)
-        if not path.is_file():
-            raise FileNotFoundError(f"Input netlist not found: {path}")
-        return path
-    input_path = work_dir / "input.v"
-    circuit.write_verilog(str(input_path), module_name="circuitropy_abc_in")
-    return input_path
+    Returns the ABC command that reads it and the circuit's file name.
+    """
+
+    if not isinstance(circuit, (str, os.PathLike)):
+        circuit.write_verilog(str(work_dir / "circuit.v"), module_name="circuitropy_abc_in")
+        return "read_verilog circuit.v", circuit.file_name
+
+    path = Path(circuit)
+    if not path.is_file():
+        raise FileNotFoundError(f"Input netlist not found: {path}")
+    suffix = path.suffix.lower()
+    if suffix == ".aag":
+        raise ValueError(
+            f"ABC does not read ASCII AIGER ({path.name}); convert it with: "
+            "aigtoaig in.aag out.aig"
+        )
+    if suffix == ".aig":
+        shutil.copyfile(path, work_dir / "circuit.aig")
+        return "read_aiger circuit.aig", path.name
+    shutil.copyfile(path, work_dir / "circuit.v")
+    return "read_verilog circuit.v", path.name
+
+
+def _load_result(path: Path, file_name: str) -> Circuitropy:
+    """Import a netlist written by ABC under the name of the original circuit."""
+
+    from .circuitropy import Circuitropy
+
+    if not path.is_file():
+        raise RuntimeError("abc did not produce an output netlist")
+    circuit = Circuitropy(str(path))
+    circuit.file_name = file_name
+    # The netlist lives in a temporary directory.
+    circuit.verilog_path = None
+    return circuit
+
+
+def read_aiger(path: str | os.PathLike[str]) -> Circuitropy:
+    """Import a binary AIGER netlist (``.aig``) by having ABC rewrite it as Verilog."""
+
+    return run_abc(path, "strash")
 
 
 def run_abc(circuit: CircuitLike, script: str) -> Circuitropy:
     """Run an ABC script over a circuit and return the optimized circuit.
 
     ``circuit`` may be a :class:`Circuitropy` instance or a path to a
-    Verilog/AIGER file. The result is re-imported through ABC's
-    ``write_verilog`` output, so it is always a structural netlist.
+    Verilog or binary AIGER (``.aig``) file. The result is re-imported through
+    ABC's ``write_verilog`` output, so it is always a structural netlist.
     """
-
-    from .circuitropy import Circuitropy
 
     script = script.strip().strip(";")
     if not script:
@@ -133,15 +165,11 @@ def run_abc(circuit: CircuitLike, script: str) -> Circuitropy:
 
     with tempfile.TemporaryDirectory(prefix="circuitropy_abc_") as tmp:
         work_dir = Path(tmp)
-        input_path = _materialize_input(circuit, work_dir)
-        output_path = work_dir / "output.v"
-        commands = (
-            f"{_read_command(input_path)}; strash; {script}; write_verilog {output_path}"
+        read_command, file_name = _materialize_input(circuit, work_dir)
+        _run_abc_commands(
+            [read_command, "strash", script, "write_verilog output.v"], work_dir
         )
-        _run_abc_commands(commands)
-        if not output_path.is_file():
-            raise RuntimeError("abc did not produce an output netlist")
-        return Circuitropy(str(output_path))
+        return _load_result(work_dir / "output.v", file_name)
 
 
 def abc_trajectory(
@@ -151,16 +179,20 @@ def abc_trajectory(
     compute_entropy: bool = False,
     entropy_chunks: int | None = 2,
     parallel_chunks: int = 2,
+    gpu: bool | None = None,
 ) -> PipelineReport:
     """Measure the circuit after each step of an ABC script.
 
     ABC runs once; after every ``;``-separated step the intermediate network
     is dumped and reloaded into Circuitropy for measurement. Entropy is only
-    computed when ``compute_entropy=True`` (each measurement launches the
-    bundled Rust simulator).
-    """
+    computed when ``compute_entropy=True`` (each measurement runs the bundled
+    Rust simulator), with ``entropy_chunks``, ``parallel_chunks`` and ``gpu``
+    passed on to :meth:`Circuitropy.update_entropy`.
 
-    from .circuitropy import Circuitropy
+    ``circuit`` is a :class:`Circuitropy` instance or a file, as in
+    :func:`run_abc`. An AIGER file is measured as ABC writes it out right after
+    reading it.
+    """
 
     steps = [step.strip() for step in script.split(";") if step.strip()]
     if not steps:
@@ -170,40 +202,31 @@ def abc_trajectory(
         compute_entropy=compute_entropy,
         entropy_chunks=entropy_chunks,
         parallel_chunks=parallel_chunks,
+        gpu=gpu,
     )
 
     with tempfile.TemporaryDirectory(prefix="circuitropy_abc_") as tmp:
         work_dir = Path(tmp)
-        input_path = _materialize_input(circuit, work_dir)
+        read_command, file_name = _materialize_input(circuit, work_dir)
 
-        commands = [_read_command(input_path), "strash"]
-        step_outputs: list[Path] = []
+        commands = [read_command]
+        if read_command.startswith("read_aiger"):
+            commands.append("write_verilog circuit.v")
+        commands.append("strash")
         for index, step in enumerate(steps):
-            step_output = work_dir / f"step_{index}.v"
-            commands.append(step)
-            commands.append(f"write_verilog {step_output}")
-            step_outputs.append(step_output)
-        _run_abc_commands("; ".join(commands))
+            commands += [step, f"write_verilog step_{index}.v"]
+        _run_abc_commands(commands, work_dir)
 
-        original = (
-            circuit
-            if not isinstance(circuit, (str, os.PathLike))
-            else Circuitropy(str(input_path))
-        )
+        if isinstance(circuit, (str, os.PathLike)):
+            original = _load_result(work_dir / "circuit.v", file_name)
+        else:
+            original = circuit
         results = [measure(original, context, "original")]
-        for step, step_output in zip(steps, step_outputs, strict=False):
-            if not step_output.is_file():
-                raise RuntimeError(f"abc did not produce output for step {step!r}")
+        for index, step in enumerate(steps):
             step_started = time.perf_counter()
-            step_circuit = Circuitropy(str(step_output))
-            results.append(
-                measure(
-                    step_circuit,
-                    context,
-                    step,
-                    elapsed_s=time.perf_counter() - step_started,
-                )
-            )
+            step_circuit = _load_result(work_dir / f"step_{index}.v", file_name)
+            elapsed_s = time.perf_counter() - step_started
+            results.append(measure(step_circuit, context, step, elapsed_s))
         return PipelineReport(results)
 
 
@@ -212,5 +235,6 @@ __all__ = [
     "abc_available",
     "abc_trajectory",
     "locate_abc",
+    "read_aiger",
     "run_abc",
 ]

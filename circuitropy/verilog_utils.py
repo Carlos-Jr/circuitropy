@@ -1,6 +1,6 @@
 """Helpers for parsing a simple Verilog subset and computing gate metadata."""
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Sequence
 from typing import Any
 
 _PLAIN_SIGNAL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
@@ -45,9 +45,9 @@ def _parse_const_token(token: str) -> int:
 
 
 def parse_signal_list(decl_line: str) -> list[str]:
-    """
-    Recebe algo como 'input pi0, pi1;' e retorna ['pi0', 'pi1'].
-    Aceita que a lista possa ter quebras de linha antes do ';'.
+    """Return the names in a declaration: ``input pi0, pi1;`` gives ``['pi0', 'pi1']``.
+
+    The list may span several lines before the ``;``.
     """
     decl_line = decl_line.strip()
     decl_line = re.sub(r"^(input|output|wire)\b", "", decl_line).strip()
@@ -59,7 +59,7 @@ def parse_signal_list(decl_line: str) -> list[str]:
         if not name:
             continue
         cleaned = name
-        # Suporte basico a qualificadores comuns em declaracoes de portas/fios.
+        # Drop the qualifiers commonly found in port and wire declarations.
         while True:
             updated = re.sub(r"^(wire|reg|logic|signed|unsigned)\b\s*", "", cleaned)
             if updated == cleaned:
@@ -74,12 +74,12 @@ def parse_signal_list(decl_line: str) -> list[str]:
 
 
 def parse_verilog(text: str):
-    """
-    Parser simples para um subset de Verilog:
-      - input ...
-      - output ...
-      - wire ...
-      - assign <dest> = <expr>;
+    """Parse the supported Verilog subset.
+
+    Only ``input``, ``output`` and ``wire`` declarations and
+    ``assign <dest> = <expr>;`` statements are read; anything else in the text
+    is ignored. Returns ``(inputs, outputs, wires, assigns)``, with ``assigns``
+    a list of ``(dest, expr)`` pairs.
     """
     text = _strip_comments(text)
 
@@ -168,53 +168,6 @@ def _strip_outer_parentheses(tokens: Sequence[str]) -> list[str]:
     return tokens
 
 
-def extract_deps(expr: str, known_signals: Sequence[str]) -> list[str]:
-    """Extrai variaveis usadas na expressao, filtrando por sinais conhecidos."""
-    known_set = set(known_signals)
-    deps: list[str] = []
-    seen = set()
-    for token in _tokenize_expr(expr):
-        if token in known_set and token not in seen:
-            seen.add(token)
-            deps.append(token)
-    return deps
-
-
-def compute_levels(
-    inputs: list[str],
-    assigns: list[tuple[str, str]],
-    all_signals: list[str],
-) -> dict[str, int]:
-    """
-    Computa o nivel logico de cada sinal atribuido:
-      - Entradas no nivel 0
-      - Para cada 'dest = expr', nivel(dest) = 1 + max(nivel(dos sinais usados em expr))
-    """
-    level: dict[str, int] = {}
-    for inp in inputs:
-        level[inp] = 0
-
-    assigns_left = assigns.copy()
-    changed = True
-    while assigns_left and changed:
-        changed = False
-        still_left = []
-        for dest, expr in assigns_left:
-            deps = extract_deps(expr, all_signals)
-            if all(d in level for d in deps):
-                level[dest] = 1 + max(level[d] for d in deps) if deps else 1
-                changed = True
-            else:
-                still_left.append((dest, expr))
-        assigns_left = still_left
-
-    for signal_name in all_signals:
-        if signal_name not in level:
-            level[signal_name] = 0
-
-    return level
-
-
 def _parse_gate_literal_tokens(tokens: Sequence[str]) -> tuple[str, int]:
     inv = 0
     current = _strip_outer_parentheses(tokens)
@@ -270,15 +223,14 @@ def _literal_const_value(literal: tuple[str, int]) -> int | None:
     return _parse_const_token(signal_name) ^ inv
 
 
-def _pick_anchor_signal(
-    known_signals: Sequence[str],
-    forbidden: Sequence[str],
-) -> str:
-    forbidden_set = set(forbidden)
+def _pick_anchor_signal(known_signals: Collection[str], output_signal: str) -> str:
+    """First known signal other than the output being defined.
+
+    The schema has no constant operator, so constants are written as
+    ``x & ~x`` or ``x | ~x`` over an arbitrary existing signal.
+    """
     for signal_name in known_signals:
-        if signal_name in forbidden_set:
-            continue
-        if _is_signal_name(signal_name):
+        if signal_name != output_signal and _is_signal_name(signal_name):
             return signal_name
     raise ValueError(
         "Cannot represent a constant assignment without at least one existing signal"
@@ -295,18 +247,18 @@ def _const_to_gate(value: int, anchor_signal: str) -> tuple[str, list[tuple[str,
 
 def extract_gate_from_expr(
     expr: str,
-    known_signals: Sequence[str],
+    known_signals: Collection[str],
     output_signal: str,
 ) -> tuple[str, list[tuple[str, int]]]:
-    """
-    Extrai um fanout simples de uma expressao:
-      - Apenas '&', '|' e '~' sao permitidos
-      - '~' so pode aparecer diretamente em um literal
-      - Cada atribuicao deve resultar em uma unica saida simples
+    """Read an expression as one gate, returned as ``(op, literals)``.
 
-    Se a expressao tiver apenas um literal, ela e tratada como um fio:
-      x -> "-"
-      ~x -> "-" com inversao local
+    Only ``&``, ``|`` and ``~`` are allowed, with ``~`` applied directly to a
+    signal, and an expression has one or two literals. A single literal is a
+    wire: ``x`` and ``~x`` both give op ``-``, the second one inverted.
+    One-bit constants are folded away.
+
+    ``known_signals`` is searched once per literal: pass a set or a dict, in
+    declaration order if it is a dict.
     """
     tokens = _strip_outer_parentheses(_tokenize_expr(expr))
 
@@ -326,7 +278,7 @@ def extract_gate_from_expr(
             f"Assignments must have exactly 1 or 2 literals: {expr}"
         )
 
-    # Simplificacao local para permitir constantes 1-bit (ex.: 1'b1).
+    # Fold 1-bit constants such as 1'b1.
     simplified_literal: tuple[str, int] | None = None
     simplified_const: int | None = None
 
@@ -356,82 +308,74 @@ def extract_gate_from_expr(
         signal_name, inv = simplified_literal
         if _is_const_token(signal_name):
             const_value = _parse_const_token(signal_name) ^ inv
-            anchor_signal = _pick_anchor_signal(known_signals, forbidden=[output_signal])
+            anchor_signal = _pick_anchor_signal(known_signals, output_signal)
             return _const_to_gate(const_value, anchor_signal)
         return "-", [(signal_name, inv)]
     elif simplified_const is not None:
-        anchor_signal = _pick_anchor_signal(known_signals, forbidden=[output_signal])
+        anchor_signal = _pick_anchor_signal(known_signals, output_signal)
         return _const_to_gate(simplified_const, anchor_signal)
 
-    known_set = set(known_signals)
     for signal_name, _ in literals:
-        if signal_name not in known_set:
+        if signal_name not in known_signals:
             raise ValueError(f"Unknown signal in expression: {signal_name}")
     return gate_op, literals
 
 
 def build_gates(
     assigns: Sequence[tuple[str, str]],
-    known_signals: Sequence[str],
+    known_signals: Collection[str],
 ) -> list[dict[str, Any]]:
+    """Turn each assignment into a gate dict.
+
+    ``output`` and ``op`` describe the gate, ``fanin`` its ``(signal, inverted)``
+    literals, and ``signal_inputs`` the distinct signals among them.
+    """
     gates: list[dict[str, Any]] = []
     for dest, expr in assigns:
         gate_op, fanin = extract_gate_from_expr(expr, known_signals, output_signal=dest)
-        signal_inputs: list[str] = []
-        seen_inputs = set()
-        for signal_name, _ in fanin:
-            if signal_name in seen_inputs:
-                continue
-            seen_inputs.add(signal_name)
-            signal_inputs.append(signal_name)
         gates.append(
             {
                 "output": dest,
                 "op": gate_op,
                 "fanin": fanin,
-                "signal_inputs": signal_inputs,
-                "expr": expr,
+                "signal_inputs": list(dict.fromkeys(name for name, _ in fanin)),
             }
         )
     return gates
 
 
-def build_drivers(gates: Iterable[dict[str, Any]]) -> dict[str, list[str]]:
-    drivers: dict[str, list[str]] = {}
-    for gate in gates:
-        output = gate["output"]  # type: ignore[index]
-        inputs = gate["signal_inputs"]  # type: ignore[index]
-        drivers[output] = list(inputs)
-    return drivers
+def order_gates(gates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the gates with every gate after the ones it reads.
 
+    Raises if they form a loop: only combinational circuits are supported.
+    """
+    gate_by_output = {gate["output"]: gate for gate in gates}
+    missing = {
+        output: sum(name in gate_by_output for name in gate["signal_inputs"])
+        for output, gate in gate_by_output.items()
+    }
+    readers: dict[str, list[str]] = {output: [] for output in gate_by_output}
+    for output, gate in gate_by_output.items():
+        for name in gate["signal_inputs"]:
+            if name in readers:
+                readers[name].append(output)
 
-def compute_cone_for_gate(
-    gate_output: str,
-    inputs: Sequence[str],
-    drivers: dict[str, list[str]],
-) -> list[str]:
-    cone_set = set()
-    visited = set()
-    stack = [gate_output]
-    input_set = set(inputs)
+    ordered = [output for output, count in missing.items() if count == 0]
+    # The list grows while it is walked: each gate releases its readers.
+    for output in ordered:
+        for reader in readers[output]:
+            missing[reader] -= 1
+            if missing[reader] == 0:
+                ordered.append(reader)
 
-    while stack:
-        signal = stack.pop()
-        if signal in visited:
-            continue
-        visited.add(signal)
-
-        if signal in input_set:
-            cone_set.add(signal)
-            continue
-
-        if signal in drivers:
-            stack.extend(drivers[signal])
-
-    return [inp for inp in inputs if inp in cone_set]
+    if len(ordered) < len(gate_by_output):
+        looped = next(output for output, count in missing.items() if count > 0)
+        raise ValueError(f"The netlist has a combinational loop involving '{looped}'")
+    return [gate_by_output[output] for output in ordered]
 
 
 def load_verilog(verilog_path: str):
+    """Parse a Verilog file; see :func:`parse_verilog`."""
     with open(verilog_path, encoding="utf-8") as f:
         text = f.read()
     return parse_verilog(text)

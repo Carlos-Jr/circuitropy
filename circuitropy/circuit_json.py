@@ -32,6 +32,12 @@ def to_json(
     return document
 
 
+def write_json(self, output_path: str | os.PathLike[str]) -> None:
+    """Write the circuit as a versioned JSON document: ``to_json`` with the defaults."""
+
+    to_json(self, output_path)
+
+
 def from_json(cls, source: str | os.PathLike[str] | dict[str, Any]):
     """Build a Circuitropy object from a JSON file path or an in-memory document.
 
@@ -76,4 +82,4 @@ def upgrade_schema(document: dict[str, Any]) -> CircuitDocument:
     return schema.upgrade_document(document)
 
 
-__all__ = ["from_json", "to_json", "upgrade_schema", "validate_schema"]
+__all__ = ["from_json", "to_json", "upgrade_schema", "validate_schema", "write_json"]

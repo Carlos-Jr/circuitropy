@@ -92,7 +92,7 @@ python -m pip install -e ".[dev]"     # development (viz + test + docs + tooling
 | Extra | Contents |
 |---|---|
 | `viz` | `matplotlib`, `networkx` |
-| `test` | `pytest`, `pytest-cov`, `hypothesis` |
+| `test` | `pytest`, `pytest-cov` |
 | `docs` | `mkdocs-material` |
 | `dev` | `viz` + `test` + `docs` + `ruff`, `mypy`, `build`, `twine` |
 

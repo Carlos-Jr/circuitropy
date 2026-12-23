@@ -16,12 +16,7 @@ from .optimization_methods import (
     apply_depth_oriented,
     apply_energy_oriented,
 )
-from .optimization_methods.eo_do_rs_bridge import (
-    RustBinaryUnavailable,
-)
-from .optimization_methods.eo_do_rs_bridge import (
-    run_transform as _run_rust_transform,
-)
+from .optimization_methods.eo_do_rs_bridge import RustBinaryUnavailable, run_transform
 
 Overview = dict[str, Any]
 Transformation = Callable[[Overview], Overview]
@@ -42,12 +37,6 @@ def _normalize_method(method: object) -> str:
             )
         normalized = value
     return normalized.strip().lower()
-
-
-def _state_overview_like(self) -> Overview:
-    """Return a deep copy of the current Circuitropy state as an overview-like dict."""
-
-    return deepcopy(_state_overview(self))
 
 
 METHOD_REGISTRY: dict[str, Transformation] = {
@@ -72,7 +61,7 @@ def _transform_overview(method_key: str, overview: Overview) -> Overview:
 
     if backend in {"auto", "rust"}:
         try:
-            return _run_rust_transform(overview, method_key)
+            return run_transform(overview, method_key)
         except RustBinaryUnavailable as exc:
             if backend == "rust":
                 raise RuntimeError(
@@ -84,12 +73,17 @@ def _transform_overview(method_key: str, overview: Overview) -> Overview:
                 stacklevel=2,
             )
 
-    transform = METHOD_REGISTRY[method_key]
-    return transform(overview)
+    # The Python implementation rewires the overview it is given.
+    return METHOD_REGISTRY[method_key](deepcopy(overview))
 
 
 def apply(self, method: object):
-    """Apply a registered optimization method to the current circuit."""
+    """Rewire this circuit with a registered optimization method and return it.
+
+    ``method`` is ``DEPTH_ORIENTED`` or ``ENERGY_ORIENTED``. Any previously
+    computed entropy is discarded. Use ``circuit.copy().apply(...)`` to keep the
+    original.
+    """
 
     if not self.node:
         raise ValueError(
@@ -103,8 +97,7 @@ def apply(self, method: object):
             f"Unknown apply method {method!r}. Available methods: {available}"
         )
 
-    overview = _state_overview_like(self)
-    transformed = _transform_overview(method_key, overview)
+    transformed = _transform_overview(method_key, _state_overview(self))
 
     self.file_name = str(transformed["file_name"])
     self.pi = list(transformed["pis"])

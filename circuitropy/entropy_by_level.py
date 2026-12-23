@@ -35,6 +35,7 @@ def entropy_by_level(
     self,
     energies: Mapping[int, object] | None = None,
     as_arrays: bool = False,
+    gpu: bool | None = None,
 ) -> dict:
     """Aggregate per-gate entropy loss by topological level.
 
@@ -60,6 +61,9 @@ def entropy_by_level(
 
         Plain Python lists: JSON-serializable and directly accepted by
         matplotlib/numpy/pandas.
+    gpu : bool | None
+        Where to run that simulation, as in ``update_entropy``. Unused when
+        ``energies`` is given.
 
     Returns
     -------
@@ -79,7 +83,7 @@ def entropy_by_level(
             "Circuit has no nodes. Run generate_overview() before entropy_by_level()."
         )
     if energies is None:
-        energies = self.gate_energies()
+        energies = self.gate_energies(gpu=gpu)
 
     grouped: dict[int, list[tuple[int, float]]] = defaultdict(list)
     for node in self.node:
@@ -134,6 +138,7 @@ def plot_entropy_by_level(
     figsize: tuple[float, float] = (10.0, 5.5),
     dpi: int = 180,
     title: str | None = None,
+    gpu: bool | None = None,
 ) -> dict[int, dict]:
     """Render the circuit's entropy-loss profile by topological level.
 
@@ -165,6 +170,8 @@ def plot_entropy_by_level(
     figsize, dpi : figure size in inches and resolution.
     title : str | None
         Custom title; defaults to one built from the circuit file name.
+    gpu : bool | None
+        Where to simulate (see :func:`entropy_by_level`).
 
     Returns
     -------
@@ -187,7 +194,7 @@ def plot_entropy_by_level(
         raise ValueError("cumulative=True requires agg='sum'")
 
     parsed_window = _parse_level_window(level_window)
-    stats = entropy_by_level(self, energies=energies)
+    stats = entropy_by_level(self, energies=energies, gpu=gpu)
 
     if parsed_window is None:
         visible = stats

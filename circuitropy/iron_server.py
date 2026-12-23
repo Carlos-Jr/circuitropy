@@ -44,7 +44,7 @@ class IronSimServer:
         if not Path(self._binary).exists():
             raise FileNotFoundError(
                 f"circuit_sim binary not found at {self._binary}. "
-                "Run: cd iron_circuit_sim && cargo build --release"
+                "Run: cd circuitropy/iron_circuit_sim && cargo build --release"
             )
         env = None
         if self._threads is not None:
@@ -111,7 +111,7 @@ class IronSimServer:
             self._kill_locked()
             raise IronSimError(
                 "circuit_sim server exited unexpectedly. If the binary predates "
-                "the `serve` command, rebuild it: cd iron_circuit_sim && cargo build --release"
+                "the `serve` command, rebuild it: cd circuitropy/iron_circuit_sim && cargo build --release"
             )
         try:
             response = json.loads(line)
@@ -123,6 +123,7 @@ class IronSimServer:
         return response
 
     def request(self, payload):
+        """Send one command and return its response, raising IronSimError on failure."""
         with self._lock:
             self._ensure_started_locked()
             return self._request_locked(payload)
@@ -139,16 +140,21 @@ class IronSimServer:
     ):
         """Simulate an overview dict; returns the server response dict.
 
-        The response always carries ``total_entropy`` and ``n_nodes``; with
-        ``per_gate=True`` it also carries ``nodes`` with per-gate entropies
-        and energies. ``mode="auto"`` runs full when max support ≤ 25 and a
-        whole-table chunk sweep otherwise.
+        The response always carries ``total_entropy``, ``n_nodes`` and
+        ``backend``, the mode that really ran (``full``, ``chunk`` or
+        ``gpu``); with ``per_gate=True`` it also carries ``nodes`` with
+        per-gate entropies and energies. The entropies are bit-identical in
+        every mode, so ``mode`` only decides what does the work:
 
-        ``mode="gpu"`` runs the same whole-table sweep on the video card
-        through wgpu, producing bit-identical counts. It pays a fixed
-        device-open cost of roughly 100 ms, so it only pays off from a few
-        hundred thousand vectors up, and it errors out if no adapter is
-        available instead of silently falling back.
+        - ``"auto"`` (default) → the fastest of the three for this circuit,
+          by estimated cost. The video card is opened once and kept open, so
+          a server that has already used it picks it more readily. Falls back
+          to the CPU when there is no card or it fails.
+        - ``"cpu"`` → like ``auto``, without the video card.
+        - ``"gpu"`` → the whole table on the video card; an error if no
+          adapter can run it.
+        - ``"full"`` / ``"chunk"`` → each gate over its own support / the
+          whole table, both on the CPU.
         """
         payload = {"cmd": "sim", "circuit": overview, "mode": mode, "per_gate": per_gate}
         if start is not None:
@@ -283,17 +289,21 @@ class IronIncremental:
         return self._srv.request({"cmd": "inc_remove", "id": int(gate_id)})
 
     def set_pos(self, pos):
+        """Declare the primary outputs, by gate or PI id."""
         return self._srv.request({"cmd": "inc_set_pos", "pos": [int(p) for p in pos]})
 
     # -- queries -----------------------------------------------------------
 
     def total_entropy(self) -> float:
+        """Total entropy of the current circuit, in bits."""
         return float(self._srv.request({"cmd": "inc_total"})["total_entropy"])
 
     def energy(self, gate_id) -> float:
+        """Energy ``H(inputs) - H(outputs)`` of one gate, in bits."""
         return float(self._srv.request({"cmd": "inc_energy", "id": int(gate_id)})["energy"])
 
     def energies(self) -> dict:
+        """Energy of every gate, keyed by gate id."""
         response = self._srv.request({"cmd": "inc_energies"})
         return {int(n["gate"]): float(n["energy"]) for n in response["nodes"]}
 
@@ -308,6 +318,7 @@ class IronIncremental:
     # -- lifecycle -----------------------------------------------------------
 
     def close(self):
+        """Stop the session's server process; the session is lost."""
         self._srv.close()
 
     def __enter__(self):

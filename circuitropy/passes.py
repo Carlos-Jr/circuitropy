@@ -39,13 +39,18 @@ class OptimizationContext:
     """Shared knobs for a pipeline run.
 
     ``compute_entropy=False`` keeps pipeline runs cheap; enable it to record
-    the entropy trajectory (each measurement launches the Rust simulator).
+    the entropy trajectory (each measurement runs the Rust simulator).
+    ``entropy_chunks``, ``parallel_chunks`` and ``gpu`` are passed on to
+    :meth:`Circuitropy.update_entropy`; by default the simulator uses the video
+    card whenever that is faster. ``seed`` and ``options`` are not read by the
+    built-in passes: they are there for custom ones.
     """
 
     seed: int | None = None
     compute_entropy: bool = False
     entropy_chunks: int | None = 2
     parallel_chunks: int = 2
+    gpu: bool | None = None
     options: dict[str, Any] = field(default_factory=dict)
 
 
@@ -89,6 +94,7 @@ def measure(
         entropy = circuit.update_entropy(
             chunks=context.entropy_chunks,
             parallel_chunks=context.parallel_chunks,
+            gpu=context.gpu,
         )
     return OptimizationResult(
         pass_name=pass_name,
@@ -110,6 +116,7 @@ class CircuitPass:
         circuit: Circuitropy,
         context: OptimizationContext,
     ) -> Circuitropy:
+        """Return the transformed circuit, leaving ``circuit`` untouched."""
         raise NotImplementedError
 
     def run(
@@ -218,9 +225,11 @@ class PipelineReport:
 
     @property
     def final_circuit(self) -> Circuitropy:
+        """The circuit produced by the last step."""
         return self.results[-1].circuit
 
     def rows(self) -> list[dict[str, Any]]:
+        """One plain dict per step, ready for a DataFrame or a CSV."""
         return [
             {
                 "step": result.pass_name,
@@ -233,6 +242,7 @@ class PipelineReport:
         ]
 
     def format_table(self) -> str:
+        """Fixed-width text table with one line per step."""
         header = f"{'step':<28} {'nodes':>8} {'depth':>7} {'entropy':>12} {'time_s':>8}"
         lines = [header, "-" * len(header)]
         for result in self.results:
@@ -283,13 +293,17 @@ class Pipeline:
         Expected shape::
 
             {
-              "passes": ["cleanup", {"abc": {"script": "balance; resyn2"}},
+              "passes": ["validate_schema", {"abc": {"script": "balance; resyn2"}},
                          "energy_oriented"],
               "seed": 42,
               "compute_entropy": true,
               "entropy_chunks": 4,
-              "parallel_chunks": 2
+              "parallel_chunks": 2,
+              "gpu": null
             }
+
+        ``gpu`` is ``true`` (always the video card), ``false`` (never) or
+        ``null``/absent (whenever it is faster).
         """
 
         raw_passes = config.get("passes", [])
@@ -310,6 +324,7 @@ class Pipeline:
             compute_entropy=bool(config.get("compute_entropy", False)),
             entropy_chunks=config.get("entropy_chunks", 2),
             parallel_chunks=int(config.get("parallel_chunks", 2)),
+            gpu=config.get("gpu"),
             options=dict(config.get("options", {})),
         )
         return cls(passes), context

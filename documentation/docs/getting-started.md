@@ -20,7 +20,7 @@ Available extras:
 | Extra | Contents |
 |---|---|
 | `viz` | `matplotlib`, `networkx` (DAG rendering and entropy plots) |
-| `test` | `pytest`, `pytest-cov`, `hypothesis` |
+| `test` | `pytest`, `pytest-cov` |
 | `docs` | `mkdocs-material` |
 | `dev` | `viz` + `test` + `docs` + `ruff`, `mypy`, `build`, `twine` |
 
