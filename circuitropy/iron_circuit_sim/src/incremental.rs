@@ -7,8 +7,11 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde_json::json;
 
-use crate::circuit::{fanin_joint_map, Circuit, FaninJoint, FanoutEntry, Gate, Op, MAX_GATE_ARITY};
-use crate::sim::chunk::{effective_block_size, simulate_chunk};
+use crate::circuit::{
+    ensure, fanin_joint_map, validate_gate_shape, Circuit, FaninJoint, FanoutEntry, Gate,
+};
+use crate::sim::chunk::{effective_block_size, simulate_schedule};
+use crate::sim::schedule::Schedule;
 use crate::sim::shared::{
     eval_output_words, compute_joint_counts, gen_pi_word, last_word_mask_from_total, num_words,
     pushforward_output_joint, NodeResult,
@@ -20,17 +23,14 @@ use crate::stats::entropy;
 /// 2 MiB; a 2000-gate circuit stays around 4 GiB.
 pub const MAX_INCREMENTAL_PIS: usize = 24;
 
-macro_rules! ensure {
-    ($cond:expr, $($arg:tt)*) => {
-        if !$cond {
-            return Err(format!($($arg)*));
-        }
-    };
-}
-
 struct IncNode {
     fanin: Vec<(u32, u32)>,
     fanout: Vec<FanoutEntry>,
+    data: GateData,
+}
+
+/// Everything derived from a gate's definition and the tables it reads.
+struct GateData {
     /// Which signals `input_joint` spans; see `fanin_joint_map`.
     input_map: FaninJoint,
     /// Global truth table (over all PIs) per output.
@@ -63,7 +63,8 @@ pub struct IncrementalCircuit {
     pi_index: HashMap<u32, u32>,
     pi_tts: Vec<Vec<u64>>,
     pos: Vec<u32>,
-    nodes: HashMap<u32, IncNode>,
+    /// Ordered by id, so totals always add the energies in the same order.
+    nodes: BTreeMap<u32, IncNode>,
     /// node id → node ids that read at least one of its outputs.
     consumers: HashMap<u32, HashSet<u32>>,
     n_words: usize,
@@ -105,7 +106,7 @@ impl IncrementalCircuit {
             pi_index,
             pi_tts,
             pos: Vec::new(),
-            nodes: HashMap::new(),
+            nodes: BTreeMap::new(),
             consumers: HashMap::new(),
             n_words,
             total_bits,
@@ -158,8 +159,8 @@ impl IncrementalCircuit {
         ensure!(!self.nodes.contains_key(&id), "Node {} already exists; use replace_gate", id);
         self.validate_gate_def(id, &fanin, &fanout)?;
 
-        let (input_map, output_tts, input_joint, output_joint, energy) =
-            self.compute_gate_data(&fanin, &fanout);
+        let data = self.compute_gate_data(&fanin, &fanout);
+        let energy = data.energy;
         for &(src, _) in &fanin {
             if self.nodes.contains_key(&src) {
                 self.consumers.entry(src).or_default().insert(id);
@@ -171,11 +172,7 @@ impl IncrementalCircuit {
             IncNode {
                 fanin,
                 fanout,
-                input_map,
-                output_tts,
-                input_joint,
-                output_joint,
-                energy,
+                data,
             },
         );
 
@@ -244,7 +241,7 @@ impl IncrementalCircuit {
         let recomputed = self.recompute_dirty(&dirty);
         Ok(EditReport {
             recomputed,
-            energy: Some(self.nodes[&id].energy),
+            energy: Some(self.nodes[&id].data.energy),
             total_entropy: self.total_entropy(),
         })
     }
@@ -285,30 +282,31 @@ impl IncrementalCircuit {
     }
 
     pub fn gate_energy(&self, id: u32) -> Option<f64> {
-        self.nodes.get(&id).map(|n| n.energy)
+        self.nodes.get(&id).map(|n| n.data.energy)
     }
 
     /// (gate_id, energy) for every gate, sorted by id.
     pub fn energies(&self) -> Vec<(u32, f64)> {
-        let mut out: Vec<(u32, f64)> = self.nodes.iter().map(|(&id, n)| (id, n.energy)).collect();
-        out.sort_by_key(|&(id, _)| id);
-        out
+        self.nodes
+            .iter()
+            .map(|(&id, n)| (id, n.data.energy))
+            .collect()
     }
 
     /// Sum of per-gate energies, accumulated in gate-id order so repeated
     /// queries are bit-identical.
     pub fn total_entropy(&self) -> f64 {
-        self.energies().iter().map(|&(_, e)| e).sum()
+        self.nodes.values().map(|n| n.data.energy).sum()
     }
 
     pub fn node_result(&self, id: u32) -> Option<NodeResult> {
         self.nodes.get(&id).map(|n| NodeResult {
             gate_id: id,
-            n_inputs: n.input_map.len(),
+            n_inputs: n.data.input_map.len(),
             n_outputs: n.fanout.len(),
             total: self.total_bits,
-            input_joint: n.input_joint.clone(),
-            output_joint: n.output_joint.clone(),
+            input_joint: n.data.input_joint.clone(),
+            output_joint: n.data.output_joint.clone(),
         })
     }
 
@@ -319,12 +317,10 @@ impl IncrementalCircuit {
         let levels = self.compute_levels();
         let supports = self.compute_supports();
 
-        let mut ids: Vec<u32> = self.nodes.keys().copied().collect();
-        ids.sort();
-        let nodes: Vec<serde_json::Value> = ids
+        let nodes: Vec<serde_json::Value> = self
+            .nodes
             .iter()
-            .map(|&id| {
-                let n = &self.nodes[&id];
+            .map(|(id, n)| {
                 let fanin: Vec<[u32; 2]> = n.fanin.iter().map(|&(s, o)| [s, o]).collect();
                 let fanout: Vec<serde_json::Value> = n
                     .fanout
@@ -341,8 +337,8 @@ impl IncrementalCircuit {
                     "id": id,
                     "fanin": fanin,
                     "fanout": fanout,
-                    "level": levels[&id],
-                    "suport": supports[&id],
+                    "level": levels[id],
+                    "suport": supports[id],
                 })
             })
             .collect();
@@ -356,15 +352,15 @@ impl IncrementalCircuit {
     }
 
     /// Recompute the whole circuit from scratch in chunk mode and compare
-    /// every joint histogram with the cached state — the plan's central
-    /// correctness invariant, as exact integer equality.
+    /// every joint histogram with the cached state, as exact integer equality.
     pub fn check_consistency(&self) -> Result<(), String> {
         let circuit = self.rebuild_circuit();
         if circuit.gates.is_empty() {
             return Ok(());
         }
-        let block = effective_block_size(self.total_bits, None);
-        let results = simulate_chunk(&circuit, 0, self.total_bits, block);
+        let schedule = Schedule::new(&circuit);
+        let block = effective_block_size(self.total_bits, schedule.n_slots, None);
+        let results = simulate_schedule(&circuit, &schedule, 0, self.total_bits, block);
         ensure!(
             results.len() == self.nodes.len(),
             "consistency check: {} gates simulated, {} cached",
@@ -372,14 +368,14 @@ impl IncrementalCircuit {
             self.nodes.len()
         );
         for r in &results {
-            let node = &self.nodes[&r.gate_id];
+            let cached = &self.nodes[&r.gate_id].data;
             ensure!(
-                node.input_joint == r.input_joint,
+                cached.input_joint == r.input_joint,
                 "consistency check failed: input_joint of gate {} diverges from scratch simulation",
                 r.gate_id
             );
             ensure!(
-                node.output_joint == r.output_joint,
+                cached.output_joint == r.output_joint,
                 "consistency check failed: output_joint of gate {} diverges from scratch simulation",
                 r.gate_id
             );
@@ -395,20 +391,7 @@ impl IncrementalCircuit {
         fanin: &[(u32, u32)],
         fanout: &[FanoutEntry],
     ) -> Result<(), String> {
-        ensure!(
-            fanin.len() <= MAX_GATE_ARITY,
-            "Node {}: {} fanins exceed the maximum gate arity {}",
-            id,
-            fanin.len(),
-            MAX_GATE_ARITY
-        );
-        ensure!(
-            fanout.len() <= MAX_GATE_ARITY,
-            "Node {}: {} fanout outputs exceed the maximum gate arity {}",
-            id,
-            fanout.len(),
-            MAX_GATE_ARITY
-        );
+        validate_gate_shape(id, fanin.len(), fanout)?;
 
         for (fi, &(src, out_idx)) in fanin.iter().enumerate() {
             if self.pi_index.contains_key(&src) {
@@ -441,48 +424,6 @@ impl IncrementalCircuit {
                 ));
             }
         }
-
-        for (fo_idx, fo) in fanout.iter().enumerate() {
-            ensure!(
-                !fo.input_indices.is_empty(),
-                "Node {}, fanout[{}]: output must have at least 1 input",
-                id,
-                fo_idx
-            );
-            ensure!(
-                fo.input_indices.len() == fo.invert.len(),
-                "Node {}, fanout[{}]: input and invert must have same length",
-                id,
-                fo_idx
-            );
-            for &idx in &fo.input_indices {
-                ensure!(
-                    idx < fanin.len(),
-                    "Node {}, fanout[{}]: input index {} >= fanin len {}",
-                    id,
-                    fo_idx,
-                    idx,
-                    fanin.len()
-                );
-            }
-            if fo.op == Op::Wire {
-                ensure!(
-                    fo.input_indices.len() == 1,
-                    "Node {}, fanout[{}]: Wire requires exactly 1 input",
-                    id,
-                    fo_idx
-                );
-            }
-            if fo.op == Op::Majority {
-                ensure!(
-                    fo.input_indices.len() % 2 == 1,
-                    "Node {}, fanout[{}]: Majority requires odd number of inputs, got {}",
-                    id,
-                    fo_idx,
-                    fo.input_indices.len()
-                );
-            }
-        }
         Ok(())
     }
 
@@ -490,16 +431,12 @@ impl IncrementalCircuit {
         if let Some(&j) = self.pi_index.get(&src) {
             &self.pi_tts[j as usize]
         } else {
-            &self.nodes[&src].output_tts[out_idx as usize]
+            &self.nodes[&src].data.output_tts[out_idx as usize]
         }
     }
 
     /// Evaluate one gate over the cached global TTs of its fanins.
-    fn compute_gate_data(
-        &self,
-        fanin: &[(u32, u32)],
-        fanout: &[FanoutEntry],
-    ) -> (FaninJoint, Vec<Vec<u64>>, Vec<u64>, Vec<u64>, f64) {
+    fn compute_gate_data(&self, fanin: &[(u32, u32)], fanout: &[FanoutEntry]) -> GateData {
         let fanin_tts: Vec<&[u64]> = fanin
             .iter()
             .map(|&(src, out_idx)| self.signal_tt(src, out_idx))
@@ -524,7 +461,13 @@ impl IncrementalCircuit {
         let input_joint = compute_joint_counts(&read_tts, self.n_words, self.total_bits);
         let output_joint = pushforward_output_joint(fanout, &input_map, &input_joint);
         let energy = entropy(&input_joint) - entropy(&output_joint);
-        (input_map, output_tts, input_joint, output_joint, energy)
+        GateData {
+            input_map,
+            output_tts,
+            input_joint,
+            output_joint,
+            energy,
+        }
     }
 
     /// BFS over consumer edges, including the starting node.
@@ -567,16 +510,9 @@ impl IncrementalCircuit {
             .collect();
         let mut recomputed = 0usize;
         while let Some(id) = ready.pop_front() {
-            let fanin = self.nodes[&id].fanin.clone();
-            let fanout = self.nodes[&id].fanout.clone();
-            let (input_map, output_tts, input_joint, output_joint, energy) =
-                self.compute_gate_data(&fanin, &fanout);
-            let node = self.nodes.get_mut(&id).unwrap();
-            node.input_map = input_map;
-            node.output_tts = output_tts;
-            node.input_joint = input_joint;
-            node.output_joint = output_joint;
-            node.energy = energy;
+            let node = &self.nodes[&id];
+            let data = self.compute_gate_data(&node.fanin, &node.fanout);
+            self.nodes.get_mut(&id).unwrap().data = data;
             recomputed += 1;
 
             if let Some(consumers) = self.consumers.get(&id) {
@@ -598,85 +534,72 @@ impl IncrementalCircuit {
         recomputed
     }
 
-    /// Longest-path level per node (PIs are level 0, gates start at 1).
-    fn compute_levels(&self) -> HashMap<u32, u32> {
-        let mut memo: HashMap<u32, u32> = HashMap::with_capacity(self.nodes.len());
+    /// Node ids with every gate after the gates it reads.
+    fn topological_order(&self) -> Vec<u32> {
+        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut done: HashSet<u32> = HashSet::with_capacity(self.nodes.len());
         // Iterative DFS so deep circuits cannot overflow the stack.
         for &start in self.nodes.keys() {
             let mut stack = vec![start];
             while let Some(&cur) = stack.last() {
-                if memo.contains_key(&cur) || self.pi_index.contains_key(&cur) {
+                if done.contains(&cur) {
                     stack.pop();
                     continue;
                 }
-                let pending: Vec<u32> = self.nodes[&cur]
-                    .fanin
-                    .iter()
-                    .map(|&(src, _)| src)
-                    .filter(|src| {
-                        !self.pi_index.contains_key(src) && !memo.contains_key(src)
-                    })
-                    .collect();
-                if pending.is_empty() {
-                    let level = 1 + self.nodes[&cur]
+                let before = stack.len();
+                stack.extend(
+                    self.nodes[&cur]
                         .fanin
                         .iter()
-                        .map(|&(src, _)| memo.get(&src).copied().unwrap_or(0))
-                        .max()
-                        .unwrap_or(0);
-                    memo.insert(cur, level);
+                        .map(|&(src, _)| src)
+                        .filter(|src| self.nodes.contains_key(src) && !done.contains(src)),
+                );
+                if stack.len() == before {
+                    done.insert(cur);
+                    order.push(cur);
                     stack.pop();
-                } else {
-                    stack.extend(pending);
                 }
             }
         }
-        memo
+        order
     }
 
-    /// PI support per node as sorted id lists, via a bitmask memo.
+    /// Longest-path level per node (PIs are level 0, gates start at 1).
+    fn compute_levels(&self) -> HashMap<u32, u32> {
+        let mut levels: HashMap<u32, u32> = HashMap::with_capacity(self.nodes.len());
+        for id in self.topological_order() {
+            let sources = self.nodes[&id].fanin.iter();
+            let deepest = sources.filter_map(|(src, _)| levels.get(src)).max();
+            let level = 1 + deepest.copied().unwrap_or(0);
+            levels.insert(id, level);
+        }
+        levels
+    }
+
+    /// PI support per node as sorted id lists.
     fn compute_supports(&self) -> HashMap<u32, Vec<u32>> {
-        let mut memo: HashMap<u32, u64> = HashMap::with_capacity(self.nodes.len());
-        for &start in self.nodes.keys() {
-            let mut stack = vec![start];
-            while let Some(&cur) = stack.last() {
-                if memo.contains_key(&cur) || self.pi_index.contains_key(&cur) {
-                    stack.pop();
-                    continue;
-                }
-                let pending: Vec<u32> = self.nodes[&cur]
-                    .fanin
-                    .iter()
-                    .map(|&(src, _)| src)
-                    .filter(|src| {
-                        !self.pi_index.contains_key(src) && !memo.contains_key(src)
-                    })
-                    .collect();
-                if pending.is_empty() {
-                    let mut mask = 0u64;
-                    for &(src, _) in &self.nodes[&cur].fanin {
-                        if let Some(&j) = self.pi_index.get(&src) {
-                            mask |= 1u64 << j;
-                        } else {
-                            mask |= memo[&src];
-                        }
-                    }
-                    memo.insert(cur, mask);
-                    stack.pop();
-                } else {
-                    stack.extend(pending);
-                }
-            }
+        // Bit j of a mask is PI j; there are at most MAX_INCREMENTAL_PIS.
+        let mut masks: HashMap<u32, u64> = HashMap::with_capacity(self.nodes.len());
+        for id in self.topological_order() {
+            let mask = self.nodes[&id]
+                .fanin
+                .iter()
+                .fold(0, |mask, (src, _)| match self.pi_index.get(src) {
+                    Some(&j) => mask | 1u64 << j,
+                    None => mask | masks[src],
+                });
+            masks.insert(id, mask);
         }
 
-        memo.into_iter()
+        masks
+            .into_iter()
             .map(|(id, mask)| {
-                let mut sup: Vec<u32> = (0..self.pis.len())
+                let mut support: Vec<u32> = (0..self.pis.len())
                     .filter(|&j| mask >> j & 1 == 1)
                     .map(|j| self.pis[j])
                     .collect();
-                sup.sort();
-                (id, sup)
+                support.sort_unstable();
+                (id, support)
             })
             .collect()
     }
@@ -701,7 +624,7 @@ impl IncrementalCircuit {
                         fanin: n.fanin.clone(),
                         fanout: n.fanout.clone(),
                         support: Vec::new(), // chunk mode never reads it
-                        input_map: n.input_map.clone(),
+                        input_map: n.data.input_map.clone(),
                     },
                 )
             })
@@ -720,7 +643,7 @@ impl IncrementalCircuit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circuit::parse_circuit;
+    use crate::circuit::{parse_circuit, Op};
 
     fn wire(idx: usize, inverted: bool) -> FanoutEntry {
         FanoutEntry {

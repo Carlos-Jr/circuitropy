@@ -4,13 +4,14 @@
 
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::circuit::Circuit;
 use crate::sim::shared::{
-    compute_gate_refcounts, compute_joint_counts, eval_output_words, mask_last_word, num_words,
-    pushforward_output_joint, release_refcount, NodeResult, STANDARD_PI_WORDS,
+    compute_joint_counts, eval_output_words, mask_last_word, num_words, NodeResult,
+    STANDARD_PI_WORDS,
 };
+use crate::sim::schedule::{last_read, pending_reads};
 
 #[inline]
 fn truth_table_bits(k: usize) -> usize {
@@ -44,18 +45,14 @@ fn gen_pi_tt(pi_id: u32, support: &[u32]) -> Vec<u64> {
 
     if pos < 6 {
         let pattern = STANDARD_PI_WORDS[pos];
-        for w in &mut tt {
-            *w = pattern;
-        }
+        tt.fill(pattern);
     } else {
         let words_per_stripe = 1usize << (pos - 6);
         let mut i = 0usize;
         while i < nw {
             i += words_per_stripe;
             let end = (i + words_per_stripe).min(nw);
-            for w in &mut tt[i..end] {
-                *w = !0u64;
-            }
+            tt[i..end].fill(!0u64);
             i = end;
         }
     }
@@ -161,10 +158,8 @@ fn expand_tt(old_tt: &[u64], old_support: &[u32], new_support: &[u32]) -> Vec<u6
     }
 
     let mut cur = old_tt.to_vec();
-    let mut cur_k = old_k;
-    for &p in &new_only_pos {
-        cur = insert_free_var(&cur, cur_k, p);
-        cur_k += 1;
+    for (inserted, &p) in new_only_pos.iter().enumerate() {
+        cur = insert_free_var(&cur, old_k + inserted, p);
     }
 
     mask_last_word(&mut cur, new_k);
@@ -178,15 +173,15 @@ fn resolve_fanin_tt<'a>(
     src_id: u32,
     src_output_idx: u32,
     gate_support: &[u32],
-    pi_set: &HashSet<u32>,
-    tt_store: &'a HashMap<u32, (Vec<u32>, Vec<Vec<u64>>)>,
+    circuit: &Circuit,
+    tt_store: &'a HashMap<u32, Vec<Vec<u64>>>,
 ) -> Cow<'a, [u64]> {
-    if pi_set.contains(&src_id) {
+    if circuit.pi_set.contains(&src_id) {
         Cow::Owned(gen_pi_tt(src_id, gate_support))
     } else {
-        let (src_sup, src_outputs) = &tt_store[&src_id];
-        let tt = &src_outputs[src_output_idx as usize];
-        if src_sup.as_slice() == gate_support {
+        let src_sup = &circuit.gates[&src_id].support;
+        let tt = &tt_store[&src_id][src_output_idx as usize];
+        if src_sup == gate_support {
             Cow::Borrowed(tt.as_slice())
         } else {
             Cow::Owned(expand_tt(tt, src_sup, gate_support))
@@ -194,27 +189,26 @@ fn resolve_fanin_tt<'a>(
     }
 }
 
+/// Simulate every gate over the complete truth table of its own support.
+///
+/// Gates of one level never read each other, so each level is evaluated in
+/// parallel; a gate's tables are dropped once its last consumer has run.
 pub fn process_circuit(circuit: &Circuit) -> Vec<NodeResult> {
     eprintln!(
         "  Full mode will process all {} gates in topological order",
         circuit.gates.len()
     );
 
-    let refcounts = compute_gate_refcounts(circuit);
-    let mut tt_store: HashMap<u32, (Vec<u32>, Vec<Vec<u64>>)> = HashMap::new();
-    let mut results: Vec<NodeResult> = Vec::new();
+    let mut pending = pending_reads(circuit);
+    let mut tt_store: HashMap<u32, Vec<Vec<u64>>> = HashMap::new();
+    let mut results: Vec<NodeResult> = Vec::with_capacity(circuit.gates.len());
 
-    for level in 1..=circuit.max_level {
-        let Some(gate_ids) = circuit.levels.get(&level) else {
-            continue;
-        };
-
-        let gates_here: Vec<_> = gate_ids.iter().map(|id| &circuit.gates[id]).collect();
-
+    for gate_ids in circuit.levels.values() {
         // Parallel: compute all gates at this level.
-        let computed: Vec<(u32, Vec<u32>, Vec<Vec<u64>>, NodeResult)> = gates_here
+        let computed: Vec<(Vec<Vec<u64>>, NodeResult)> = gate_ids
             .par_iter()
-            .map(|g| {
+            .map(|id| {
+                let g = &circuit.gates[id];
                 let sup = &g.support;
                 let total = truth_table_total(sup.len());
                 let nw = num_words(truth_table_bits(sup.len()));
@@ -224,7 +218,7 @@ pub fn process_circuit(circuit: &Circuit) -> Vec<NodeResult> {
                     .fanin
                     .iter()
                     .map(|&(src_id, src_out_idx)| {
-                        resolve_fanin_tt(src_id, src_out_idx, sup, &circuit.pi_set, &tt_store)
+                        resolve_fanin_tt(src_id, src_out_idx, sup, circuit, &tt_store)
                     })
                     .collect();
 
@@ -254,38 +248,22 @@ pub fn process_circuit(circuit: &Circuit) -> Vec<NodeResult> {
                     .collect();
                 let input_joint = compute_joint_counts(&input_refs, nw, total);
 
-                // Output joint distribution: deterministic pushforward of the
-                // input distribution, never counted over the output words.
-                let output_joint =
-                    pushforward_output_joint(&g.fanout, &g.input_map, &input_joint);
-
-                let result = NodeResult {
-                    gate_id: g.id,
-                    n_inputs: g.input_map.len(),
-                    n_outputs: output_tts.len(),
-                    total,
-                    input_joint,
-                    output_joint,
-                };
-
-                (g.id, sup.clone(), output_tts, result)
+                let result = NodeResult::from_input_joint(g, total, input_joint);
+                (output_tts, result)
             })
             .collect();
 
         // Sequential: store results and manage refcounts.
-        for (gid, sup, output_tts, node_result) in computed {
-            let g = &circuit.gates[&gid];
+        for (output_tts, node_result) in computed {
+            let gid = node_result.gate_id;
             results.push(node_result);
-            tt_store.insert(gid, (sup, output_tts));
+            tt_store.insert(gid, output_tts);
 
-            for &(src_id, _) in &g.fanin {
-                if release_refcount(&refcounts, src_id) {
-                    tt_store.remove(&src_id);
+            let read = circuit.gates[&gid].fanin.iter().map(|&(src, _)| src);
+            for id in read.chain([gid]) {
+                if last_read(&mut pending, id) {
+                    tt_store.remove(&id);
                 }
-            }
-
-            if release_refcount(&refcounts, gid) {
-                tt_store.remove(&gid);
             }
         }
     }

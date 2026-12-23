@@ -2,10 +2,9 @@
 //! Entradas: contagens acumuladas por node (`NodeResult`).
 //! Saidas: entropia local e entropia total do circuito.
 
-use rayon::prelude::*;
-
 use crate::sim::shared::NodeResult;
 
+/// Shannon entropy, in bits, of the distribution given by `counts`.
 pub fn entropy(counts: &[u64]) -> f64 {
     let total: u64 = counts.iter().sum();
     if total == 0 {
@@ -22,13 +21,13 @@ pub fn entropy(counts: &[u64]) -> f64 {
     h
 }
 
+/// Sum of the gate energies, added in the order of `results` so the same counts
+/// always give the same bits. Every backend returns gates sorted by id.
 pub fn total_entropy(results: &[NodeResult]) -> f64 {
-    results
-        .par_iter()
-        .map(local_entropy)
-        .sum()
+    results.iter().map(local_entropy).sum()
 }
 
+/// Energy of one gate: `H(inputs) - H(outputs)`, the bits it erases.
 pub fn local_entropy(result: &NodeResult) -> f64 {
     entropy(&result.input_joint) - entropy(&result.output_joint)
 }

@@ -1,4 +1,4 @@
-//! Objetivo: executar a simulacao inteira na placa de video, em paralelo por palavra de 32 vetores.
+//! Objetivo: executar a simulacao inteira na placa de video, em paralelo por bloco de 128 vetores.
 //! Entradas: `Circuit` parseado e a faixa `[start, start + count)` da tabela-verdade.
 //! Saidas: `Vec<NodeResult>` identico ao produzido pelos modos CPU, ordenado por gate_id.
 //!
@@ -7,44 +7,59 @@
 //! O kernel bit-paralelo da CPU ja processa 64 vetores por palavra, e cada
 //! palavra e independente das outras: todo operador (`&`, `|`, `^`, maioria,
 //! inversao) atua bit a bit. A GPU explora exatamente essa independencia — uma
-//! invocacao por palavra de 32 vetores, o circuito inteiro rodado
-//! sequencialmente dentro dela, sem barreira alguma entre gates. Onde a CPU tem
-//! dezenas de threads, a GPU tem dezenas de milhares.
+//! invocacao por bloco de 128 vetores (quatro palavras de 32 bits), o circuito
+//! inteiro rodado sequencialmente dentro dela, sem barreira alguma entre gates.
+//! Onde a CPU tem dezenas de threads, a GPU tem dezenas de milhares.
 //!
-//! A faixa pedida e cortada em *tiles* dimensionados pela memoria que o device
-//! informa ter livre; os histogramas se acumulam na GPU entre tiles e sao
-//! trazidos para a CPU antes que qualquer contador de 32 bits possa estourar.
+//! A faixa pedida e cortada em *tiles* pequenos o bastante para a cache da
+//! placa e para a memoria que ela informa ter livre; os histogramas se acumulam
+//! na GPU entre tiles e sao trazidos para a CPU antes que qualquer contador de
+//! 32 bits possa estourar.
 
 pub mod device;
 pub mod program;
 pub mod shader;
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 pub use device::{GpuContext, GpuInfo};
 
 use crate::api::format_bytes;
 use crate::circuit::Circuit;
-use crate::sim::shared::{pushforward_output_joint, NodeResult};
+use crate::sim::shared::NodeResult;
 
-/// Vectors packed into one GPU word. WGSL has no 64-bit integer in its core
-/// feature set, so the GPU kernel is 32 lanes wide where the CPU is 64.
-const VECTORS_PER_WORD: u64 = 32;
+/// Vectors one GPU invocation simulates at once: a `vec4<u32>` block. WGSL has
+/// no 64-bit integer in its core feature set, hence four 32-lane words where
+/// the CPU kernel uses 64-lane ones.
+const VECTORS_PER_BLOCK: u64 = 32 * shader::WORDS_PER_BLOCK as u64;
 
-/// Cap on the words of a single tile. `run_word` computes the word's first
-/// vector as `w * 32` in 32-bit arithmetic, so `w` must stay below 2^27; the
+/// Storage of one block of one signal.
+const BYTES_PER_BLOCK: u64 = 4 * shader::WORDS_PER_BLOCK as u64;
+
+/// Cap on the blocks of a single tile. `run_block` computes the block's first
+/// vector as `w * 128` in 32-bit arithmetic, so `w` must stay below 2^25; the
 /// cap also bounds a tile at 2^31 vectors, keeping every u32 histogram bin
 /// below its overflow point within one accumulation window.
-const MAX_TILE_WORDS: u64 = 1 << 26;
+const MAX_TILE_BLOCKS: u64 = 1 << 24;
 
 /// Vectors that may accumulate into the device-side u32 histograms before they
 /// are drained into the host's u64 accumulators. A bin can never count more
 /// than one vector each, so staying at or below `u32::MAX` cannot wrap.
 const MAX_VECTORS_PER_FLUSH: u64 = u32::MAX as u64;
 
-/// Overrides the automatic tile size, in vectors. Useful when the card is
-/// shared with a desktop session that needs the memory back, and to exercise
-/// the multi-tile path in tests.
+/// Vectors per tile unless [`TILE_ENV`] says otherwise. A tile this size keeps
+/// tens of thousands of invocations busy; larger ones only spill the signals
+/// out of the card's cache.
+const DEFAULT_TILE_VECTORS: u64 = 1 << 22;
+
+/// Tiles queued on the device before the host waits for the oldest one, so that
+/// a long sweep reports real progress and does not pile up command buffers.
+const MAX_TILES_IN_FLIGHT: usize = 4;
+
+/// Overrides the tile size, in vectors. The memory the device reports still
+/// caps it.
 pub const TILE_ENV: &str = "CIRCUIT_SIM_GPU_TILE";
 
 /// Report every adapter wgpu can reach, best candidate first.
@@ -58,10 +73,53 @@ pub fn devices() -> Vec<GpuInfo> {
 /// counts are integers, every vector is visited exactly once, and the joint
 /// output histograms are derived by the same pushforward.
 ///
-/// Opening a device costs on the order of a hundred milliseconds, so a caller
-/// simulating repeatedly should hold a [`GpuSimulator`] instead.
+/// Runs on the device returned by [`shared`], so only the first call of the
+/// process pays for opening it.
 pub fn simulate_gpu(circuit: &Circuit, start: u64, count: u64) -> Result<Vec<NodeResult>, String> {
-    GpuSimulator::open()?.simulate(circuit, start, count)
+    if let Some(reason) = program::unsupported(circuit) {
+        return Err(reason);
+    }
+    let result = shared()?.simulate(circuit, start, count);
+    if result.is_err() {
+        // The device may have been lost; the next call opens a new one.
+        *lock_shared() = SharedDevice::Closed;
+    }
+    result
+}
+
+/// The GPU this process keeps open between simulations.
+enum SharedDevice {
+    Closed,
+    Open(Arc<GpuSimulator>),
+    Unavailable(String),
+}
+
+static SHARED_DEVICE: Mutex<SharedDevice> = Mutex::new(SharedDevice::Closed);
+
+fn lock_shared() -> std::sync::MutexGuard<'static, SharedDevice> {
+    SHARED_DEVICE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The process-wide simulator, opened on first use. A failure to open is
+/// remembered too, so machines without a GPU probe for one only once.
+pub fn shared() -> Result<Arc<GpuSimulator>, String> {
+    let mut device = lock_shared();
+    if let SharedDevice::Closed = *device {
+        *device = match GpuSimulator::open() {
+            Ok(gpu) => SharedDevice::Open(Arc::new(gpu)),
+            Err(e) => SharedDevice::Unavailable(e),
+        };
+    }
+    match &*device {
+        SharedDevice::Open(gpu) => Ok(Arc::clone(gpu)),
+        SharedDevice::Unavailable(e) => Err(e.clone()),
+        SharedDevice::Closed => unreachable!("the device was just opened"),
+    }
+}
+
+/// Whether [`shared`] would return without opening a device.
+pub fn is_open() -> bool {
+    matches!(*lock_shared(), SharedDevice::Open(_))
 }
 
 /// An opened GPU, reusable across simulations.
@@ -84,8 +142,7 @@ impl GpuSimulator {
         &self.ctx.info
     }
 
-    /// Cap the vectors held on the device at once. `None` restores the
-    /// automatic size derived from the memory the device reports free.
+    /// Set the vectors held on the device at once. `None` restores the default.
     pub fn set_tile_vectors(&mut self, tile_vectors: Option<u64>) {
         self.tile_vectors = tile_vectors;
     }
@@ -100,41 +157,29 @@ impl GpuSimulator {
         if circuit.gates.is_empty() {
             return Ok(Vec::new());
         }
-        if circuit.pis.len() > 64 {
-            return Err(format!(
-                "GPU mode supports up to 64 PIs; circuit has {}",
-                circuit.pis.len()
-            ));
-        }
 
         let program = program::compile(circuit)?;
         let run = GpuRun::new(&self.ctx, &program, count, self.tile_vectors)?;
         let counts = run.execute(start, count)?;
 
-        // The kernel only ever counts joint *input* patterns; every output is a
-        // deterministic function of the fanin pattern, so the output histogram
-        // is the pushforward of the merged input histogram — same as chunk mode.
-        let mut results: Vec<NodeResult> = program
-            .gate_ids
-            .iter()
-            .zip(program.hist_offsets.iter())
-            .map(|(&gate_id, &offset)| {
-                let gate = &circuit.gates[&gate_id];
-                let k = gate.input_map.len();
-                let offset = offset as usize;
-                let input_joint = counts[offset..offset + (1usize << k)].to_vec();
-                let output_joint =
-                    pushforward_output_joint(&gate.fanout, &gate.input_map, &input_joint);
-                NodeResult {
-                    gate_id,
-                    n_inputs: k,
-                    n_outputs: gate.fanout.len(),
-                    total: count,
-                    input_joint,
-                    output_joint,
-                }
-            })
-            .collect();
+        // The kernel only counts joint *input* patterns; the output histogram
+        // is derived from them, same as chunk mode.
+        let mut results = Vec::with_capacity(program.gate_ids.len());
+        for (gate_id, &offset) in program.gate_ids.iter().zip(&program.hist_offsets) {
+            let gate = &circuit.gates[gate_id];
+            let offset = offset as usize;
+            let input_joint = counts[offset..offset + (1usize << gate.input_map.len())].to_vec();
+            // Every vector lands in exactly one pattern. A sum that is off means
+            // the device dropped work, and no result is better than a wrong one.
+            let counted: u64 = input_joint.iter().sum();
+            if counted != count {
+                return Err(format!(
+                    "GPU returned inconsistent counts: gate {} saw {} of {} vectors",
+                    gate_id, counted, count
+                ));
+            }
+            results.push(NodeResult::from_input_joint(gate, count, input_joint));
+        }
 
         results.sort_by_key(|r| r.gate_id);
         Ok(results)
@@ -151,7 +196,7 @@ struct GpuRun<'a> {
     params: wgpu::Buffer,
     hist: wgpu::Buffer,
     staging: wgpu::Buffer,
-    tile_words: u64,
+    tile_blocks: u64,
 }
 
 impl<'a> GpuRun<'a> {
@@ -164,29 +209,28 @@ impl<'a> GpuRun<'a> {
         let info = &ctx.info;
         let device = &ctx.device;
 
-        let bytes_per_word = (program.n_slots as u64) * 4;
+        let bytes_per_block = (program.n_slots as u64) * BYTES_PER_BLOCK;
         let budget = info.signal_budget_bytes();
-        // Words past the device's dispatch limit are picked up by the kernel's
-        // grid-stride loop, so memory is the only bound on tile size — except
-        // that a tile never has to be wider than the whole requested sweep.
-        let mut tile_words = (budget / bytes_per_word)
-            .min(MAX_TILE_WORDS)
-            .min(count.div_ceil(VECTORS_PER_WORD));
-        if let Some(requested) = tile_vectors {
-            tile_words = tile_words.min(requested.div_ceil(VECTORS_PER_WORD).max(1));
-        }
-        if tile_words == 0 {
+        // Blocks past the device's dispatch limit are picked up by the kernel's
+        // grid-stride loop, so they do not bound the tile size.
+        let tile_blocks = tile_vectors
+            .unwrap_or(DEFAULT_TILE_VECTORS)
+            .div_ceil(VECTORS_PER_BLOCK)
+            .min(budget / bytes_per_block)
+            .min(MAX_TILE_BLOCKS)
+            .min(count.div_ceil(VECTORS_PER_BLOCK));
+        if tile_blocks == 0 {
             return Err(format!(
-                "One truth-table word needs {} of signal storage on the GPU, above the {} budget \
+                "One 128-vector block needs {} of signal storage on the GPU, above the {} budget \
                  available; this circuit's peak live signal count ({}) is too high for this device.",
-                format_bytes(bytes_per_word as u128),
+                format_bytes(bytes_per_block as u128),
                 format_bytes(budget as u128),
                 program.n_slots
             ));
         }
-        let mode = shader::histogram_mode(program, info.max_compute_workgroup_storage_size);
-        let source = shader::generate(program, mode);
+        let source = shader::generate(program);
 
+        let memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("circuit_sim_kernel"),
@@ -206,7 +250,7 @@ impl<'a> GpuRun<'a> {
 
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -225,11 +269,11 @@ impl<'a> GpuRun<'a> {
         );
         let sig = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("signals"),
-            size: tile_words * bytes_per_word,
+            size: tile_blocks * bytes_per_block,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let hist_bytes = (program.total_bins as u64) * 4;
+        let hist_bytes = u64::from(program.total_bins) * 4;
         let hist = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("histograms"),
             size: hist_bytes,
@@ -257,18 +301,18 @@ impl<'a> GpuRun<'a> {
             ],
         });
 
+        if let Some(error) = pollster::block_on(memory_scope.pop()) {
+            return Err(format!("Not enough memory on the GPU: {}", error));
+        }
+
         eprintln!(
-            "  GPU plan: {} gates, {} signal slots, {} histogram bins ({} accumulation), \
-             tile {} vectors ({} of signal storage)",
+            "  GPU plan: {} gates, {} signal slots, {} histogram bins, tile {} vectors \
+             ({} of signal storage)",
             program.gate_ids.len(),
             program.n_slots,
             program.total_bins,
-            match mode {
-                shader::HistogramMode::Workgroup => "workgroup-local",
-                shader::HistogramMode::Global => "global",
-            },
-            tile_words * VECTORS_PER_WORD,
-            format_bytes((tile_words * bytes_per_word) as u128),
+            tile_blocks * VECTORS_PER_BLOCK,
+            format_bytes((tile_blocks * bytes_per_block) as u128),
         );
 
         Ok(Self {
@@ -279,7 +323,7 @@ impl<'a> GpuRun<'a> {
             params,
             hist,
             staging,
-            tile_words,
+            tile_blocks,
         })
     }
 
@@ -289,7 +333,7 @@ impl<'a> GpuRun<'a> {
         let queue = &self.ctx.queue;
 
         let mut totals = vec![0u64; self.program.total_bins as usize];
-        let tile_vectors = self.tile_words * VECTORS_PER_WORD;
+        let tile_vectors = self.tile_blocks * VECTORS_PER_BLOCK;
         let n_tiles = count.div_ceil(tile_vectors);
         eprintln!(
             "  GPU sweep [{}, {}+{}) in {} tile(s)",
@@ -300,26 +344,33 @@ impl<'a> GpuRun<'a> {
         let t0 = Instant::now();
         let progress_step = (n_tiles / 20).max(1);
         let mut pending_vectors = 0u64;
-        let mut done = 0u64;
+        let mut in_flight = VecDeque::with_capacity(MAX_TILES_IN_FLIGHT + 1);
 
         for tile in 0..n_tiles {
             let offset = tile * tile_vectors;
             let tile_count = tile_vectors.min(count - offset);
             let base = start.wrapping_add(offset);
-            let n_words = tile_count.div_ceil(VECTORS_PER_WORD);
+            let n_blocks = tile_count.div_ceil(VECTORS_PER_BLOCK);
 
-            // Params: n_words, base_lo, base_hi, last_mask, n_pi, code_len.
+            // Mirrors the WGSL `Params` struct, tail padding included.
+            let mask = last_block_mask(tile_count);
             let params = [
-                n_words as u32,
+                mask[0],
+                mask[1],
+                mask[2],
+                mask[3],
+                n_blocks as u32,
                 base as u32,
                 (base >> 32) as u32,
-                last_word_mask(tile_count),
                 (self.program.pi_desc.len() / 2) as u32,
                 self.program.code.len() as u32,
+                0,
+                0,
+                0,
             ];
             queue.write_buffer(&self.params, 0, bytes_of(&params));
 
-            let groups = n_words
+            let groups = n_blocks
                 .div_ceil(shader::WORKGROUP_SIZE as u64)
                 .min(self.ctx.info.max_compute_workgroups_per_dimension as u64)
                 as u32;
@@ -335,16 +386,24 @@ impl<'a> GpuRun<'a> {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.dispatch_workgroups(groups, 1, 1);
             }
-            queue.submit(Some(encoder.finish()));
+            in_flight.push_back(queue.submit(Some(encoder.finish())));
+            if in_flight.len() > MAX_TILES_IN_FLIGHT {
+                device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: in_flight.pop_front(),
+                        timeout: None,
+                    })
+                    .map_err(|e| format!("GPU wait failed: {}", e))?;
+            }
 
             pending_vectors += tile_count;
-            done += 1;
+            let done = tile + 1;
             // Device bins are u32; drain them before they can wrap.
-            if pending_vectors + tile_vectors > MAX_VECTORS_PER_FLUSH || tile + 1 == n_tiles {
+            if pending_vectors + tile_vectors > MAX_VECTORS_PER_FLUSH || done == n_tiles {
                 self.drain_histograms(&mut totals)?;
                 pending_vectors = 0;
             }
-            if n_tiles > 1 && done % progress_step == 0 {
+            if n_tiles > 1 && done.is_multiple_of(progress_step) {
                 eprintln!("  tiles {}/{} done", done, n_tiles);
             }
         }
@@ -389,8 +448,8 @@ impl<'a> GpuRun<'a> {
                 .slice(..)
                 .get_mapped_range()
                 .map_err(|e| format!("GPU histogram mapping failed: {}", e))?;
-            for (total, chunk) in totals.iter_mut().zip(view.chunks_exact(4)) {
-                *total += u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+            for (total, &bin) in totals.iter_mut().zip(view.as_chunks::<4>().0) {
+                *total += u64::from(u32::from_le_bytes(bin));
             }
         }
         self.staging.unmap();
@@ -398,15 +457,17 @@ impl<'a> GpuRun<'a> {
     }
 }
 
-/// Valid lanes of a tile's last word. The CPU kernel's equivalent works on
-/// 64-lane words; the GPU's are 32 lanes wide, so it needs its own.
-fn last_word_mask(tile_count: u64) -> u32 {
-    let rem = (tile_count & 31) as u32;
-    if rem == 0 {
-        !0u32
-    } else {
-        (1u32 << rem) - 1
-    }
+/// Valid lanes of a tile's last block, one mask per 32-bit word. Words wholly
+/// past the end of the tile are zero, so nothing they hold is ever counted.
+fn last_block_mask(tile_count: u64) -> [u32; shader::WORDS_PER_BLOCK as usize] {
+    let valid = match tile_count % VECTORS_PER_BLOCK {
+        0 => VECTORS_PER_BLOCK,
+        rem => rem,
+    };
+    std::array::from_fn(|word| {
+        let in_word = valid.saturating_sub(32 * word as u64).min(32);
+        ((1u64 << in_word) - 1) as u32
+    })
 }
 
 /// Tile size requested through [`TILE_ENV`].
@@ -597,8 +658,8 @@ mod tests {
     fn gpu_matches_cpu_on_unaligned_ranges_and_tiles() {
         let Some(mut gpu) = simulator() else { return };
         let mut rng = Rng(0x0bad_c0de_1234_5678);
-        // 12 PIs = 4096 vectors, so a 100-vector tile forces a multi-tile sweep
-        // with partial words at both ends.
+        // 12 PIs = 4096 vectors, so a 300-vector tile (3 blocks) forces a
+        // multi-tile sweep ending in a partial block.
         let json = random_circuit(&mut rng, 12, 4);
         let (circuit, _) = parse_circuit(&json).unwrap();
 
@@ -611,7 +672,7 @@ mod tests {
             (4095, 1),
         ] {
             let want = simulate_chunk(&circuit, start, count, count);
-            for tile in [None, Some(32), Some(100), Some(1024)] {
+            for tile in [None, Some(1), Some(300), Some(1024)] {
                 gpu.set_tile_vectors(tile);
                 let got = gpu.simulate(&circuit, start, count).unwrap();
                 assert_eq!(

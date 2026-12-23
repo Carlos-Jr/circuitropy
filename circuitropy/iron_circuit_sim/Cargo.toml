@@ -2,10 +2,11 @@
 name = "circuit_sim"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 rayon = "1.10"
 lz4_flex = "0.11"
 # GPU backend (feature `gpu`, enabled by default). wgpu picks Vulkan, Metal,
@@ -31,6 +32,3 @@ gpu = ["dep:wgpu", "dep:pollster"]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-
-# target-cpu = "native" deve ser passado via RUSTFLAGS, não aqui.
-# Use: RUSTFLAGS="-C target-cpu=native" cargo build --release

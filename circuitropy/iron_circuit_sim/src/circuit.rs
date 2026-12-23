@@ -297,7 +297,7 @@ pub fn parse_circuit(data: &str) -> Result<(Circuit, u64), String> {
     let mut levels: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut max_level = 0u32;
 
-    for n in &cj.nodes {
+    for n in cj.nodes {
         ensure!(
             n.level >= 1,
             "Node {}: level {} is invalid; gate levels start at 1",
@@ -322,79 +322,20 @@ pub fn parse_circuit(data: &str) -> Result<(Circuit, u64), String> {
         }
 
         let mut fanout: Vec<FanoutEntry> = Vec::with_capacity(n.fanout.len());
-        for (fo_idx, fo) in n.fanout.iter().enumerate() {
+        for (fo_idx, fo) in n.fanout.into_iter().enumerate() {
             let op = Op::parse(&fo.op)
                 .map_err(|e| format!("Node {}: {} in fanout[{}]", n.id, e, fo_idx))?;
 
-            ensure!(
-                !fo.input.is_empty(),
-                "Node {}, fanout[{}]: output must have at least 1 input",
-                n.id,
-                fo_idx
-            );
-
-            ensure!(
-                fo.input.len() == fo.invert.len(),
-                "Node {}, fanout[{}]: input and invert must have same length",
-                n.id,
-                fo_idx
-            );
-
-            for &idx in &fo.input {
-                ensure!(
-                    idx < fanin.len(),
-                    "Node {}, fanout[{}]: input index {} >= fanin len {}",
-                    n.id,
-                    fo_idx,
-                    idx,
-                    fanin.len()
-                );
-            }
-
-            if op == Op::Wire {
-                ensure!(
-                    fo.input.len() == 1,
-                    "Node {}, fanout[{}]: Wire requires exactly 1 input",
-                    n.id,
-                    fo_idx
-                );
-            }
-
-            if op == Op::Majority {
-                ensure!(
-                    fo.input.len() % 2 == 1,
-                    "Node {}, fanout[{}]: Majority requires odd number of inputs, got {}",
-                    n.id,
-                    fo_idx,
-                    fo.input.len()
-                );
-            }
-
             fanout.push(FanoutEntry {
-                input_indices: fo.input.clone(),
+                input_indices: fo.input,
                 invert: fo.invert.iter().map(|&v| v != 0).collect(),
                 op,
             });
         }
 
-        ensure!(
-            fanin.len() <= MAX_GATE_ARITY,
-            "Node {}: {} fanins exceed the maximum gate arity {} (input joint histogram would need 2^{} entries)",
-            n.id,
-            fanin.len(),
-            MAX_GATE_ARITY,
-            fanin.len()
-        );
-        ensure!(
-            fanout.len() <= MAX_GATE_ARITY,
-            "Node {}: {} fanout outputs exceed the maximum gate arity {} (output joint histogram would need 2^{} entries)",
-            n.id,
-            fanout.len(),
-            MAX_GATE_ARITY,
-            fanout.len()
-        );
+        validate_gate_shape(n.id, fanin.len(), &fanout)?;
 
-        let mut sup = n.suport.clone();
+        let mut sup = n.suport;
         sup.sort();
         for pair in sup.windows(2) {
             ensure!(
@@ -443,6 +384,70 @@ pub fn parse_circuit(data: &str) -> Result<(Circuit, u64), String> {
     validate_circuit(&circuit)?;
 
     Ok((circuit, circuit_hash))
+}
+
+/// Validation of one gate on its own: arities, input indices and the operand
+/// count each op takes.
+pub(crate) fn validate_gate_shape(
+    id: u32,
+    n_fanin: usize,
+    fanout: &[FanoutEntry],
+) -> Result<(), String> {
+    for (count, what, joint) in [
+        (n_fanin, "fanins", "input"),
+        (fanout.len(), "fanout outputs", "output"),
+    ] {
+        ensure!(
+            count <= MAX_GATE_ARITY,
+            "Node {}: {} {} exceed the maximum gate arity {} ({} joint histogram would need 2^{} entries)",
+            id,
+            count,
+            what,
+            MAX_GATE_ARITY,
+            joint,
+            count
+        );
+    }
+
+    for (fo_idx, fo) in fanout.iter().enumerate() {
+        let n_inputs = fo.input_indices.len();
+        ensure!(
+            n_inputs > 0,
+            "Node {}, fanout[{}]: output must have at least 1 input",
+            id,
+            fo_idx
+        );
+        ensure!(
+            n_inputs == fo.invert.len(),
+            "Node {}, fanout[{}]: input and invert must have same length",
+            id,
+            fo_idx
+        );
+        for &idx in &fo.input_indices {
+            ensure!(
+                idx < n_fanin,
+                "Node {}, fanout[{}]: input index {} >= fanin len {}",
+                id,
+                fo_idx,
+                idx,
+                n_fanin
+            );
+        }
+        ensure!(
+            fo.op != Op::Wire || n_inputs == 1,
+            "Node {}, fanout[{}]: Wire requires exactly 1 input",
+            id,
+            fo_idx
+        );
+        ensure!(
+            fo.op != Op::Majority || n_inputs % 2 == 1,
+            "Node {}, fanout[{}]: Majority requires odd number of inputs, got {}",
+            id,
+            fo_idx,
+            n_inputs
+        );
+    }
+    Ok(())
 }
 
 /// Cross-node validation: every fanin reference must point at an existing
@@ -709,7 +714,7 @@ mod tests {
                 Op::And => (0..n).all(bit),
                 Op::Or => (0..n).any(bit),
                 Op::Xor => (0..n).filter(|&k| bit(k)).count() % 2 == 1,
-                Op::Majority => (0..n).filter(|&k| bit(k)).count() >= n / 2 + 1,
+                Op::Majority => (0..n).filter(|&k| bit(k)).count() > n / 2,
             }
         };
         (0..n_fanin)

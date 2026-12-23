@@ -2,7 +2,7 @@
 //! Entradas: `NodeResult`, metadados do circuito e caminhos de arquivos `.bin`.
 //! Saidas: partials compactos versionados e resultados agregados validados.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Error, ErrorKind, Read, Write};
 
@@ -69,18 +69,19 @@ pub fn write_partial_bin(
 
     for r in results {
         let raw_payload = encode_record_payload(r);
+        let raw_len = raw_payload.len();
         let compressed_payload = compress_prepend_size(&raw_payload);
-        let (codec, stored_payload) = if compressed_payload.len() < raw_payload.len() {
+        let (codec, stored_payload) = if compressed_payload.len() < raw_len {
             (CODEC_LZ4, compressed_payload)
         } else {
-            (CODEC_RAW, raw_payload.clone())
+            (CODEC_RAW, raw_payload)
         };
 
         w.write_all(&[codec])?;
         write_varint(&mut w, r.gate_id as u64)?;
         write_varint(&mut w, r.n_inputs as u64)?;
         write_varint(&mut w, r.n_outputs as u64)?;
-        write_varint(&mut w, raw_payload.len() as u64)?;
+        write_varint(&mut w, raw_len as u64)?;
         write_varint(&mut w, stored_payload.len() as u64)?;
         w.write_all(&stored_payload)?;
     }
@@ -198,19 +199,21 @@ fn decode_histogram(r: &mut ByteReader<'_>, expected_len: usize) -> io::Result<V
     Ok(out)
 }
 
-/// Fully decode a partial file into its records. Header compatibility/overlap
-/// is validated separately by `validate_partial_headers`; this only re-reads the
-/// header fields it needs to set each record's `total`.
-fn read_partial_bin(path: &str) -> std::io::Result<Vec<NodeResult>> {
-    let mut data = Vec::new();
-    File::open(path)?.read_to_end(&mut data)?;
-    let mut r = ByteReader::new(&data);
+/// Bytes of the fixed header, up to and including `n_records`.
+const HEADER_LEN: usize = 38;
 
-    let magic = r.take(4)?;
-    if magic != MAGIC.as_slice() {
+struct PartialHeader {
+    circuit_hash: u64,
+    n_pis: u32,
+    start: u64,
+    count: u64,
+    n_records: u32,
+}
+
+fn read_header(r: &mut ByteReader<'_>) -> io::Result<PartialHeader> {
+    if r.take(4)? != MAGIC.as_slice() {
         return Err(invalid_data("invalid magic; not a CSIM partial file"));
     }
-
     let version = r.u8()?;
     if version != VERSION {
         return Err(invalid_data(format!(
@@ -220,109 +223,150 @@ fn read_partial_bin(path: &str) -> std::io::Result<Vec<NodeResult>> {
     }
     let _flags = r.u8()?;
 
-    let _n_pis = r.u32le()?;
-    let _start = r.u64le()?;
-    let count = r.u64le()?;
-    let _circuit_hash = r.u64le()?;
-    let n_records = r.u32le()? as usize;
+    // Struct fields are evaluated in the order written: the file's order.
+    Ok(PartialHeader {
+        n_pis: r.u32le()?,
+        start: r.u64le()?,
+        count: r.u64le()?,
+        circuit_hash: r.u64le()?,
+        n_records: r.u32le()?,
+    })
+}
 
-    let mut records = Vec::with_capacity(n_records);
-    for _ in 0..n_records {
+/// Read only the fixed header of a partial file, without touching any record.
+fn read_partial_header(path: &str) -> io::Result<PartialHeader> {
+    let mut buf = [0u8; HEADER_LEN];
+    File::open(path)?.read_exact(&mut buf)?;
+    read_header(&mut ByteReader::new(&buf))
+}
+
+/// A record as stored: metadata plus the payload, still encoded.
+struct StoredRecord<'a> {
+    codec: u8,
+    gate_id: u32,
+    n_inputs: usize,
+    n_outputs: usize,
+    raw_len: usize,
+    payload: &'a [u8],
+}
+
+impl<'a> StoredRecord<'a> {
+    fn read(r: &mut ByteReader<'a>) -> io::Result<Self> {
         let codec = r.u8()?;
         let gate_id = r.varint_u32("gate_id")?;
         let n_inputs = r.varint_usize("n_inputs")?;
         let n_outputs = r.varint_usize("n_outputs")?;
         let raw_len = r.varint_usize("raw payload length")?;
         let stored_len = r.varint_usize("stored payload length")?;
-        let stored_payload = r.take(stored_len)?;
-
-        let payload = match codec {
-            CODEC_RAW => stored_payload.to_vec(),
-            CODEC_LZ4 => decompress_size_prepended(stored_payload)
-                .map_err(|e| invalid_data(format!("invalid LZ4 payload: {}", e)))?,
-            other => return Err(invalid_data(format!("unknown record codec {}", other))),
-        };
-
-        if payload.len() != raw_len {
-            return Err(invalid_data(format!(
-                "payload length mismatch: decoded {}, expected {}",
-                payload.len(),
-                raw_len
-            )));
-        }
-
-        let (input_joint, output_joint) =
-            decode_record_payload(&payload, n_inputs, n_outputs)?;
-        records.push(NodeResult {
+        Ok(Self {
+            codec,
             gate_id,
             n_inputs,
             n_outputs,
-            total: count,
-            input_joint,
-            output_joint,
-        });
+            raw_len,
+            payload: r.take(stored_len)?,
+        })
     }
 
+    fn decode(&self, total: u64) -> io::Result<NodeResult> {
+        let payload = match self.codec {
+            CODEC_RAW => Cow::Borrowed(self.payload),
+            CODEC_LZ4 => decompress_size_prepended(self.payload)
+                .map(Cow::Owned)
+                .map_err(|e| invalid_data(format!("invalid LZ4 payload: {}", e)))?,
+            other => return Err(invalid_data(format!("unknown record codec {}", other))),
+        };
+        if payload.len() != self.raw_len {
+            return Err(invalid_data(format!(
+                "payload length mismatch: decoded {}, expected {}",
+                payload.len(),
+                self.raw_len
+            )));
+        }
+        let (input_joint, output_joint) =
+            decode_record_payload(&payload, self.n_inputs, self.n_outputs)?;
+        Ok(NodeResult {
+            gate_id: self.gate_id,
+            n_inputs: self.n_inputs,
+            n_outputs: self.n_outputs,
+            total,
+            input_joint,
+            output_joint,
+        })
+    }
+}
+
+/// Fully decode a partial file into its records. Header compatibility/overlap
+/// is validated separately by `validate_partial_headers`.
+fn read_partial_bin(path: &str) -> io::Result<Vec<NodeResult>> {
+    let data = std::fs::read(path)?;
+    let mut r = ByteReader::new(&data);
+    let header = read_header(&mut r)?;
+    let records = (0..header.n_records)
+        .map(|_| StoredRecord::read(&mut r)?.decode(header.count))
+        .collect::<io::Result<Vec<_>>>()?;
     if !r.is_empty() {
         return Err(invalid_data("partial file has trailing bytes"));
     }
-
     Ok(records)
 }
 
+/// Read a single record for `gate_id`. Every other record is skipped without
+/// decompressing or decoding it, so only its metadata is validated.
+fn read_partial_record(path: &str, gate_id: u32) -> io::Result<Option<NodeResult>> {
+    let data = std::fs::read(path)?;
+    let mut r = ByteReader::new(&data);
+    let header = read_header(&mut r)?;
+    for _ in 0..header.n_records {
+        let record = StoredRecord::read(&mut r)?;
+        if record.gate_id == gate_id {
+            return record.decode(header.count).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Add the counts of `src`, the same gate over other vectors, to `dst`.
+fn add_counts(dst: &mut NodeResult, src: &NodeResult) {
+    dst.total += src.total;
+    for (d, &s) in dst.input_joint.iter_mut().zip(&src.input_joint) {
+        *d += s;
+    }
+    for (d, &s) in dst.output_joint.iter_mut().zip(&src.output_joint) {
+        *d += s;
+    }
+}
+
+/// The sum of a set of partial files.
+pub struct MergedPartials {
+    pub results: Vec<NodeResult>,
+    pub n_pis: u32,
+}
+
 /// Accumulate partials one file at a time so the merge never holds more than a
-/// single decoded `PartialData` in memory (besides the running accumulator),
-/// which matters for the 45-bit flow with thousands of partials.
-pub fn merge_partials(paths: &[String]) -> Vec<NodeResult> {
+/// single decoded file in memory (besides the running accumulator), which
+/// matters for the 45-bit flow with thousands of partials.
+pub fn merge_partials(paths: &[String]) -> MergedPartials {
     let validation = validate_partial_headers(paths);
-    let mut acc: HashMap<u32, NodeResult> = HashMap::new();
-    let mut expected_schema: Option<Vec<RecordSchema>> = None;
+    let mut merged: Option<Vec<NodeResult>> = None;
 
     for &i in &validation.order {
-        let records = read_partial_bin(&paths[i]).expect("Cannot read partial file");
-
-        // Validate this file's schema against the first one while accumulating.
-        let schema = record_schema(&records);
-        match &expected_schema {
-            None => expected_schema = Some(schema),
-            Some(first) => assert_eq!(
-                &schema, first,
-                "record schema mismatch in partial files"
-            ),
-        }
-
-        for r in records {
-            let e = acc.entry(r.gate_id).or_insert_with(|| NodeResult {
-                gate_id: r.gate_id,
-                n_inputs: r.n_inputs,
-                n_outputs: r.n_outputs,
-                total: 0,
-                input_joint: vec![0u64; r.input_joint.len()],
-                output_joint: vec![0u64; r.output_joint.len()],
-            });
-            for (dst, &src) in e.input_joint.iter_mut().zip(r.input_joint.iter()) {
-                *dst += src;
-            }
-            for (dst, &src) in e.output_joint.iter_mut().zip(r.output_joint.iter()) {
-                *dst += src;
+        let mut records = read_partial_bin(&paths[i]).expect("Cannot read partial file");
+        records.sort_by_key(|r| r.gate_id);
+        match &mut merged {
+            None => merged = Some(records),
+            Some(merged) => {
+                assert!(
+                    same_schema(merged, &records),
+                    "record schema mismatch in partial files"
+                );
+                for (dst, src) in merged.iter_mut().zip(&records) {
+                    add_counts(dst, src);
+                }
             }
         }
-        // `pd` is dropped here, releasing its memory before the next file.
     }
-
-    let mut results: Vec<NodeResult> = acc.into_values().collect();
-    for r in &mut results {
-        r.total = validation.total_count;
-    }
-    results.sort_by_key(|r| r.gate_id);
-
-    if let Some(expected) = expected_schema {
-        assert_eq!(
-            record_schema(&results),
-            expected,
-            "merged record schema mismatch"
-        );
-    }
+    let results = merged.unwrap_or_default();
 
     eprintln!(
         "Merged {} partial files — {} nodes, total vectors: {}",
@@ -331,61 +375,45 @@ pub fn merge_partials(paths: &[String]) -> Vec<NodeResult> {
         validation.total_count
     );
 
-    results
+    MergedPartials {
+        results,
+        n_pis: validation.n_pis,
+    }
 }
 
+/// Whether two files hold the same gates with the same joint widths.
+fn same_schema(a: &[NodeResult], b: &[NodeResult]) -> bool {
+    let shape = |r: &NodeResult| (r.gate_id, r.n_inputs, r.n_outputs);
+    a.iter().map(shape).eq(b.iter().map(shape))
+}
+
+/// Entropies of one gate over the vectors covered by `paths`, or `None` when no
+/// file mentions the gate.
 pub fn local_energy_from_partials(paths: &[String], gate_id: u32) -> Option<LocalEnergy> {
     let validation = validate_partial_headers(paths);
-    let mut acc: Option<NodeResult> = None;
+    let mut merged: Option<NodeResult> = None;
 
     for &i in &validation.order {
-        // Skip every non-target record without decompressing or decoding it.
-        let Some(result) =
-            read_partial_record(&paths[i], gate_id).expect("Cannot read partial file")
-        else {
-            continue;
-        };
-
-        let e = acc.get_or_insert_with(|| NodeResult {
-            gate_id: result.gate_id,
-            n_inputs: result.n_inputs,
-            n_outputs: result.n_outputs,
-            total: 0,
-            input_joint: vec![0u64; result.input_joint.len()],
-            output_joint: vec![0u64; result.output_joint.len()],
-        });
-        for (dst, &src) in e.input_joint.iter_mut().zip(result.input_joint.iter()) {
-            *dst += src;
-        }
-        for (dst, &src) in e.output_joint.iter_mut().zip(result.output_joint.iter()) {
-            *dst += src;
+        let record = read_partial_record(&paths[i], gate_id).expect("Cannot read partial file");
+        match (&mut merged, record) {
+            (Some(merged), Some(record)) => add_counts(merged, &record),
+            (None, Some(record)) => merged = Some(record),
+            (_, None) => {}
         }
     }
 
-    let mut result = acc?;
-    result.total = validation.total_count;
-    let input_entropy = entropy(&result.input_joint);
-    let output_entropy = entropy(&result.output_joint);
-    let energy = local_entropy(&result);
-
+    let result = merged?;
     Some(LocalEnergy {
         gate_id: result.gate_id,
         n_inputs: result.n_inputs,
         n_outputs: result.n_outputs,
-        total: result.total,
-        input_entropy,
-        output_entropy,
-        energy,
+        total: validation.total_count,
+        input_entropy: entropy(&result.input_joint),
+        output_entropy: entropy(&result.output_joint),
+        energy: local_entropy(&result),
         circuit_hash: validation.circuit_hash,
         n_pis: validation.n_pis,
     })
-}
-
-struct PartialHeader {
-    circuit_hash: u64,
-    n_pis: u32,
-    start: u64,
-    count: u64,
 }
 
 struct HeaderValidation {
@@ -394,38 +422,6 @@ struct HeaderValidation {
     circuit_hash: u64,
     n_pis: u32,
     total_count: u64,
-}
-
-/// Read only the fixed header of a partial file (the first 34 bytes, up to and
-/// including `circuit_hash`), without touching any record payload.
-fn read_partial_header(path: &str) -> io::Result<PartialHeader> {
-    let mut buf = [0u8; 34];
-    File::open(path)?.read_exact(&mut buf)?;
-    let mut r = ByteReader::new(&buf);
-
-    let magic = r.take(4)?;
-    if magic != MAGIC.as_slice() {
-        return Err(invalid_data("invalid magic; not a CSIM partial file"));
-    }
-    let version = r.u8()?;
-    if version != VERSION {
-        return Err(invalid_data(format!(
-            "unsupported CSIM version {} (expected {})",
-            version, VERSION
-        )));
-    }
-    let _flags = r.u8()?;
-    let n_pis = r.u32le()?;
-    let start = r.u64le()?;
-    let count = r.u64le()?;
-    let circuit_hash = r.u64le()?;
-
-    Ok(PartialHeader {
-        circuit_hash,
-        n_pis,
-        start,
-        count,
-    })
 }
 
 /// First pass: read just the headers, confirm the partials are compatible and
@@ -479,99 +475,6 @@ fn validate_partial_headers(paths: &[String]) -> HeaderValidation {
         n_pis,
         total_count,
     }
-}
-
-/// Read a single record for `gate_id`, advancing past every other record's
-/// payload without decompressing or decoding it. Only the header and per-record
-/// metadata are validated on this path (full schema validation is relaxed since
-/// non-target records are never decoded).
-fn read_partial_record(path: &str, gate_id: u32) -> io::Result<Option<NodeResult>> {
-    let mut data = Vec::new();
-    File::open(path)?.read_to_end(&mut data)?;
-    let mut r = ByteReader::new(&data);
-
-    let magic = r.take(4)?;
-    if magic != MAGIC.as_slice() {
-        return Err(invalid_data("invalid magic; not a CSIM partial file"));
-    }
-    let version = r.u8()?;
-    if version != VERSION {
-        return Err(invalid_data(format!(
-            "unsupported CSIM version {} (expected {})",
-            version, VERSION
-        )));
-    }
-    let _flags = r.u8()?;
-    let _n_pis = r.u32le()?;
-    let _start = r.u64le()?;
-    let count = r.u64le()?;
-    let _circuit_hash = r.u64le()?;
-    let n_records = r.u32le()? as usize;
-
-    for _ in 0..n_records {
-        let codec = r.u8()?;
-        let rec_gate = r.varint_u32("gate_id")?;
-        let n_inputs = r.varint_usize("n_inputs")?;
-        let n_outputs = r.varint_usize("n_outputs")?;
-        let raw_len = r.varint_usize("raw payload length")?;
-        let stored_len = r.varint_usize("stored payload length")?;
-
-        if rec_gate != gate_id {
-            r.take(stored_len)?; // skip payload, no decompress/decode
-            continue;
-        }
-
-        let stored_payload = r.take(stored_len)?;
-        let payload = match codec {
-            CODEC_RAW => stored_payload.to_vec(),
-            CODEC_LZ4 => decompress_size_prepended(stored_payload)
-                .map_err(|e| invalid_data(format!("invalid LZ4 payload: {}", e)))?,
-            other => return Err(invalid_data(format!("unknown record codec {}", other))),
-        };
-        if payload.len() != raw_len {
-            return Err(invalid_data(format!(
-                "payload length mismatch: decoded {}, expected {}",
-                payload.len(),
-                raw_len
-            )));
-        }
-
-        let (input_joint, output_joint) = decode_record_payload(&payload, n_inputs, n_outputs)?;
-        return Ok(Some(NodeResult {
-            gate_id: rec_gate,
-            n_inputs,
-            n_outputs,
-            total: count,
-            input_joint,
-            output_joint,
-        }));
-    }
-
-    Ok(None)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct RecordSchema {
-    gate_id: u32,
-    n_inputs: usize,
-    n_outputs: usize,
-    input_len: usize,
-    output_len: usize,
-}
-
-fn record_schema(records: &[NodeResult]) -> Vec<RecordSchema> {
-    let mut schema: Vec<RecordSchema> = records
-        .iter()
-        .map(|r| RecordSchema {
-            gate_id: r.gate_id,
-            n_inputs: r.n_inputs,
-            n_outputs: r.n_outputs,
-            input_len: r.input_joint.len(),
-            output_len: r.output_joint.len(),
-        })
-        .collect();
-    schema.sort_by_key(|s| s.gate_id);
-    schema
 }
 
 fn write_varint<W: Write>(w: &mut W, value: u64) -> io::Result<()> {
@@ -754,7 +657,7 @@ mod tests {
         write_partial_bin(&p2, 0xabc, 2, 2, 2, &r2).unwrap();
         let paths = vec![p1.clone(), p2.clone()];
 
-        let merged = merge_partials(&paths);
+        let merged = merge_partials(&paths).results;
         let local = local_energy_from_partials(&paths, 2).unwrap();
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
@@ -785,7 +688,7 @@ mod tests {
         write_partial_bin(&paths[1], 0x55, 3, 0, 2, &mk(2, 0, 0, 2)).unwrap();
         write_partial_bin(&paths[2], 0x55, 3, 2, 2, &mk(0, 2, 2, 0)).unwrap();
 
-        let merged = merge_partials(&paths);
+        let merged = merge_partials(&paths).results;
         // Energy via the record-skipping path must agree with the merged record.
         let e2 = local_energy_from_partials(&paths, 2).unwrap();
         let e7 = local_energy_from_partials(&paths, 7).unwrap();

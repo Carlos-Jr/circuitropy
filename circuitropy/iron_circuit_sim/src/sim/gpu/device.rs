@@ -4,6 +4,9 @@
 
 use std::fmt;
 
+use super::BYTES_PER_BLOCK;
+use crate::host_memory;
+
 /// Environment variable that pins the adapter selection to an adapter whose
 /// name contains the given (case-insensitive) substring.
 pub const DEVICE_ENV: &str = "CIRCUIT_SIM_GPU_DEVICE";
@@ -19,7 +22,7 @@ const MEMORY_BUDGET_DENOMINATOR: u64 = 4;
 pub struct GpuInfo {
     pub name: String,
     pub backend: String,
-    pub device_type: String,
+    pub device_type: wgpu::DeviceType,
     pub driver: String,
     pub vendor: u32,
     pub device: u32,
@@ -29,7 +32,6 @@ pub struct GpuInfo {
     pub free_memory: Option<u64>,
     pub max_buffer_size: u64,
     pub max_storage_buffer_binding_size: u64,
-    pub max_compute_workgroup_storage_size: u32,
     pub max_compute_workgroups_per_dimension: u32,
 }
 
@@ -45,8 +47,8 @@ impl GpuInfo {
             .max_buffer_size
             .min(self.max_storage_buffer_binding_size)
             // The kernel addresses the signal buffer with a u32 element index,
-            // so it cannot reach past 4 Gi words however large the device is.
-            .min(u32::MAX as u64 * 4);
+            // so it cannot reach past 4 Gi elements however large the device is.
+            .min(u64::from(u32::MAX) * BYTES_PER_BLOCK);
         if let Some(free) = self.free_memory {
             let share = free / MEMORY_BUDGET_DENOMINATOR * MEMORY_BUDGET_NUMERATOR;
             budget = budget.min(share);
@@ -58,13 +60,18 @@ impl GpuInfo {
     /// integrated one, and a software rasterizer is the last resort (it is
     /// slower than this crate's own CPU backend).
     fn rank(&self) -> u8 {
-        match self.device_type.as_str() {
-            "DiscreteGpu" => 0,
-            "IntegratedGpu" => 1,
-            "VirtualGpu" => 2,
-            "Other" => 3,
-            _ => 4,
+        match self.device_type {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Other => 3,
+            wgpu::DeviceType::Cpu => 4,
         }
+    }
+
+    /// False for a software rasterizer, which runs the kernel on the host CPU.
+    pub fn is_hardware(&self) -> bool {
+        self.device_type != wgpu::DeviceType::Cpu
     }
 }
 
@@ -72,7 +79,7 @@ impl fmt::Display for GpuInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} [{} · {} · {}]",
+            "{} [{} · {:?} · {}]",
             self.name, self.backend, self.device_type, self.driver
         )?;
         match (self.total_memory, self.free_memory) {
@@ -110,7 +117,7 @@ fn describe(adapter: &wgpu::Adapter) -> GpuInfo {
     GpuInfo {
         name: info.name.clone(),
         backend: format!("{:?}", info.backend),
-        device_type: format!("{:?}", info.device_type),
+        device_type: info.device_type,
         driver: if info.driver_info.is_empty() {
             info.driver.clone()
         } else {
@@ -122,54 +129,75 @@ fn describe(adapter: &wgpu::Adapter) -> GpuInfo {
         free_memory,
         max_buffer_size: limits.max_buffer_size,
         max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
-        max_compute_workgroup_storage_size: limits.max_compute_workgroup_storage_size,
         max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
     }
 }
 
-fn new_instance() -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+/// Backends in the order they are tried. GL is a compatibility fallback that
+/// only repeats the adapters Vulkan, Metal or DX12 already expose, and bringing
+/// it up is slow, so it is left alone when the first group has a GPU.
+const BACKEND_GROUPS: [wgpu::Backends; 2] =
+    [wgpu::Backends::PRIMARY, wgpu::Backends::SECONDARY];
+
+fn adapters(backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends &= backends;
+    let instance = wgpu::Instance::new(descriptor);
+    pollster::block_on(instance.enumerate_adapters(backends))
 }
 
 /// Every adapter wgpu can reach, best candidate first.
 pub fn enumerate() -> Vec<GpuInfo> {
-    let instance = new_instance();
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-    let mut found: Vec<GpuInfo> = adapters.iter().map(describe).collect();
-    found.sort_by_key(|g| g.rank());
+    let mut found: Vec<GpuInfo> = adapters(wgpu::Backends::all()).iter().map(describe).collect();
+    found.sort_by_key(GpuInfo::rank);
     found
 }
 
-/// Open the best available adapter, or the one named by `CIRCUIT_SIM_GPU_DEVICE`.
-pub fn open() -> Result<GpuContext, String> {
-    let instance = new_instance();
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-    if adapters.is_empty() {
-        return Err(String::from(
-            "No GPU adapter found. wgpu could not reach a Vulkan, Metal, DX12 or GL device; \
-             check that a GPU driver is installed.",
-        ));
-    }
-
+/// The best adapter available, or the best one whose name contains
+/// `CIRCUIT_SIM_GPU_DEVICE`. A software rasterizer is only picked when no
+/// hardware adapter qualifies.
+fn select_adapter() -> Result<(GpuInfo, wgpu::Adapter), String> {
     let wanted = std::env::var(DEVICE_ENV).ok().filter(|s| !s.is_empty());
-    let mut candidates: Vec<(GpuInfo, &wgpu::Adapter)> =
-        adapters.iter().map(|a| (describe(a), a)).collect();
-    if let Some(ref want) = wanted {
-        let needle = want.to_lowercase();
-        candidates.retain(|(info, _)| info.name.to_lowercase().contains(&needle));
-        if candidates.is_empty() {
-            let names: Vec<String> = adapters.iter().map(|a| a.get_info().name).collect();
-            return Err(format!(
-                "{}='{}' matches no adapter. Available: {}",
-                DEVICE_ENV,
-                want,
-                names.join(", ")
-            ));
+    let needle = wanted.as_ref().map(|name| name.to_lowercase());
+
+    let mut rejected: Vec<String> = Vec::new();
+    let mut software = None;
+    for backends in BACKEND_GROUPS {
+        let mut candidates: Vec<(GpuInfo, wgpu::Adapter)> = Vec::new();
+        for adapter in adapters(backends) {
+            let info = describe(&adapter);
+            match &needle {
+                Some(needle) if !info.name.to_lowercase().contains(needle) => {
+                    rejected.push(info.name)
+                }
+                _ => candidates.push((info, adapter)),
+            }
+        }
+        if let Some(best) = candidates.into_iter().min_by_key(|(info, _)| info.rank()) {
+            if best.0.is_hardware() {
+                return Ok(best);
+            }
+            software.get_or_insert(best);
         }
     }
-    candidates.sort_by_key(|(info, _)| info.rank());
 
-    let (info, adapter) = candidates.into_iter().next().expect("candidates non-empty");
+    software.ok_or_else(|| match wanted {
+        Some(want) if !rejected.is_empty() => format!(
+            "{}='{}' matches no adapter. Available: {}",
+            DEVICE_ENV,
+            want,
+            rejected.join(", ")
+        ),
+        _ => String::from(
+            "No GPU adapter found. wgpu could not reach a Vulkan, Metal, DX12 or GL device; \
+             check that a GPU driver is installed.",
+        ),
+    })
+}
+
+/// Open the adapter chosen by [`select_adapter`].
+pub fn open() -> Result<GpuContext, String> {
+    let (info, adapter) = select_adapter()?;
 
     // Ask for exactly what the adapter offers: the wgpu defaults cap storage
     // buffers at 128 MiB, which would force needlessly small tiles.
@@ -214,7 +242,7 @@ fn probe_memory(info: &wgpu::AdapterInfo) -> (Option<u64>, Option<u64>) {
         // Integrated parts and software rasterizers carve their working set out
         // of host RAM, so that is the honest number to budget against.
         wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu => {
-            (host_memory_total(), host_memory_available())
+            (host_memory::total_bytes(), host_memory::available_bytes())
         }
         _ => (None, None),
     }
@@ -275,23 +303,4 @@ fn probe_nvidia_smi() -> Option<(u64, u64)> {
     let total: u64 = total.trim().parse::<u64>().ok()? * 1024 * 1024;
     let used: u64 = used.trim().parse::<u64>().ok()? * 1024 * 1024;
     Some((total, total.saturating_sub(used)))
-}
-
-fn meminfo_field(field: &str) -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in meminfo.lines() {
-        if let Some(rest) = line.strip_prefix(field) {
-            let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
-            return Some(kb * 1024);
-        }
-    }
-    None
-}
-
-fn host_memory_total() -> Option<u64> {
-    meminfo_field("MemTotal:")
-}
-
-fn host_memory_available() -> Option<u64> {
-    meminfo_field("MemAvailable:")
 }
