@@ -159,12 +159,13 @@ the CPU meanwhile.
 
 ### What has been tested
 
-Results are exact integers and do not depend on the card. The GPU backend has
-been run and measured on AMD (RADV, Linux). Windows, macOS (Apple silicon) and
-ARM Linux are checked to compile (`cargo check`) but have not been run by us;
-reports with the output of `circuit_sim devices` are welcome as issues. The
-automatic choice was tuned on that AMD machine: on a much slower or faster card,
-force it with `--gpu` or `--no-gpu`.
+Results are exact integers and do not depend on the card. Speed was measured on
+AMD (RADV, Linux). On every change, CI compares the GPU and CPU counts on Linux
+(Mesa's software Vulkan), macOS (Apple silicon, Metal) and Windows (DX12 on
+Microsoft's software adapter). NVIDIA and Intel cards run the same code but have
+not been tried by us: reports with the output of `circuit_sim devices` are
+welcome as issues. The automatic choice was tuned on that AMD machine: on a much
+slower or faster card, force it with `--gpu` or `--no-gpu`.
 
 ## Build the Rust EO/DO transformer
 

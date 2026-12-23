@@ -544,6 +544,15 @@ mod tests {
     use super::*;
     use crate::circuit::parse_circuit;
     use crate::sim::chunk::simulate_chunk;
+    use std::sync::MutexGuard;
+
+    /// Held by every test that opens a device: several devices opened and
+    /// dropped at once crash Microsoft's software adapter on DX12.
+    static ONE_DEVICE: Mutex<()> = Mutex::new(());
+
+    fn lock_device() -> MutexGuard<'static, ()> {
+        ONE_DEVICE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// Deterministic xorshift, so a failure is always reproducible.
     struct Rng(u64);
@@ -649,9 +658,12 @@ mod tests {
     /// than fail — the CPU backends are still covered by their own tests.
     /// With `CIRCUIT_SIM_REQUIRE_GPU` set, a missing adapter fails the test
     /// instead, so a run that is meant to cover the GPU cannot pass without it.
-    fn simulator() -> Option<GpuSimulator> {
+    ///
+    /// Bind the guard first, so that the device is dropped before it.
+    fn simulator() -> Option<(MutexGuard<'static, ()>, GpuSimulator)> {
+        let guard = lock_device();
         match GpuSimulator::open() {
-            Ok(sim) => Some(sim),
+            Ok(sim) => Some((guard, sim)),
             Err(e) => {
                 if std::env::var_os("CIRCUIT_SIM_REQUIRE_GPU").is_some() {
                     panic!("CIRCUIT_SIM_REQUIRE_GPU is set but no GPU opened: {}", e);
@@ -664,14 +676,17 @@ mod tests {
 
     #[test]
     fn open_during_returns_what_the_work_yields() {
+        let _guard = lock_device();
         assert_eq!(open_during(|| 42), 42);
         // The second call finds the device settled and spawns nothing.
         assert_eq!(open_during(|| "again"), "again");
+        // Do not leave the shared device open next to the other tests' ones.
+        *lock_shared() = SharedDevice::Closed;
     }
 
     #[test]
     fn gpu_matches_cpu_on_random_circuits() {
-        let Some(gpu) = simulator() else { return };
+        let Some((_guard, gpu)) = simulator() else { return };
         let mut rng = Rng(0x51ed_2701_a55a_9e13);
 
         for case in 0..24 {
@@ -690,7 +705,7 @@ mod tests {
 
     #[test]
     fn gpu_matches_cpu_on_unaligned_ranges_and_tiles() {
-        let Some(mut gpu) = simulator() else { return };
+        let Some((_guard, mut gpu)) = simulator() else { return };
         let mut rng = Rng(0x0bad_c0de_1234_5678);
         // 12 PIs = 4096 vectors, so a 300-vector tile (3 blocks) forces a
         // multi-tile sweep ending in a partial block.
@@ -722,7 +737,7 @@ mod tests {
     fn gpu_matches_cpu_for_pi_indices_past_32_bits() {
         // The PI word generator splits at 32 bits; a circuit reading high PIs
         // over a far-away range is the only thing that exercises that branch.
-        let Some(gpu) = simulator() else { return };
+        let Some((_guard, gpu)) = simulator() else { return };
         let node = |id: u32, a: u32, b: u32, level: u32| {
             format!(
                 r#"{{"id":{},"fanin":[[{},0],[{},0]],"fanout":[{{"input":[0,1],"invert":[0,1],"op":"^"}},{{"input":[0,1],"invert":[0,0],"op":"&"}}],"level":{},"suport":[{},{}]}}"#,
@@ -760,7 +775,7 @@ mod tests {
     fn gpu_matches_full_mode_on_the_half_adder() {
         // The circuit worked out by hand in the README, as an end-to-end anchor
         // against a backend that is not chunk mode.
-        let Some(gpu) = simulator() else { return };
+        let Some((_guard, gpu)) = simulator() else { return };
         let json = r#"{"file_name":"half_adder","pis":[0,1],"pos":[5,6],"nodes":[
             {"id":2,"fanin":[[0,0],[1,0]],"fanout":[{"input":[0,1],"invert":[0,0],"op":"&"}],"level":1,"suport":[0,1]},
             {"id":3,"fanin":[[0,0],[2,0]],"fanout":[{"input":[0,1],"invert":[0,1],"op":"&"}],"level":2,"suport":[0,1]},
