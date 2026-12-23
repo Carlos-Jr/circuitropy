@@ -4,18 +4,29 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request supersedes its previous run; runs on main are
+# each in a group of their own and are never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   test:
+    name: Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.10", "3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -27,22 +38,37 @@ jobs:
             circuitropy/iron_circuit_sim
             circuitropy/eo_do_rs
 
+      # Software Vulkan and ABC, so that the GPU and ABC tests really run.
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers yosys-abc
+          echo "CIRCUITROPY_ABC_BIN=/usr/bin/yosys-abc" >> "$GITHUB_ENV"
+
       - name: Build Rust binaries
         run: |
-          (cd circuitropy/iron_circuit_sim && cargo build --release)
-          (cd circuitropy/eo_do_rs && cargo build --release)
+          (cd circuitropy/iron_circuit_sim && cargo build --release --locked)
+          (cd circuitropy/eo_do_rs && cargo build --release --locked)
 
       - name: Install package
         run: python -m pip install -e ".[dev]"
 
       - name: Lint (ruff)
-        run: ruff check circuitropy tests
+        run: ruff check circuitropy tests scripts
 
       - name: Type check (mypy)
         run: mypy
 
+      # A skip here means a missing tool, which would leave code untested
+      # without anyone noticing.
       - name: Tests
-        run: pytest
+        shell: bash
+        run: |
+          pytest -rs --cov=circuitropy --cov-report=term | tee pytest.log
+          if grep -E '^SKIPPED|[0-9]+ skipped' pytest.log; then
+            echo "::error::no test may be skipped on this job"
+            exit 1
+          fi
 
       - name: Smoke-test CLI
         run: |
@@ -53,23 +79,124 @@ jobs:
       # tests: the same half adder read from a netlist must report the entropy
       # the JSON path reports.
       - name: Smoke-test AIGER input
+        shell: bash
         run: |
           ./circuitropy/iron_circuit_sim/target/release/circuit_sim \
             tests/fixtures/half_adder.aag --mode full -o aiger_counts.txt \
             | tee aiger_total.txt
           grep -q '^total_circuit_entropy = 2.877444 bits' aiger_total.txt
 
-  rust-tests:
+  rust:
+    name: Rust
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             circuitropy/iron_circuit_sim
             circuitropy/eo_do_rs
-      - name: Test iron_circuit_sim
-        run: cd circuitropy/iron_circuit_sim && cargo test
-      - name: Test eo_do_rs
-        run: cd circuitropy/eo_do_rs && cargo test
+
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+
+      - name: Lint and test iron_circuit_sim
+        working-directory: circuitropy/iron_circuit_sim
+        env:
+          CIRCUIT_SIM_REQUIRE_GPU: "1"
+        run: |
+          cargo clippy --release --all-targets --locked -- -D warnings
+          cargo test --release --locked
+
+      - name: Lint and test iron_circuit_sim without the GPU backend
+        working-directory: circuitropy/iron_circuit_sim
+        run: |
+          cargo clippy --release --all-targets --locked --no-default-features -- -D warnings
+          cargo test --release --locked --no-default-features
+
+      - name: Lint and test eo_do_rs
+        working-directory: circuitropy/eo_do_rs
+        run: |
+          cargo clippy --release --all-targets --locked -- -D warnings
+          cargo test --release --locked
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            circuitropy/iron_circuit_sim
+            circuitropy/eo_do_rs
+      - name: Check both crates
+        run: |
+          (cd circuitropy/iron_circuit_sim && cargo check --locked)
+          (cd circuitropy/eo_do_rs && cargo check --locked)
+
+  other-systems:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            circuitropy/iron_circuit_sim
+            circuitropy/eo_do_rs
+
+      - name: Build and test the crates
+        run: |
+          for crate in iron_circuit_sim eo_do_rs; do
+            (cd "circuitropy/$crate" && cargo build --release --locked && cargo test --release --locked)
+          done
+
+      - name: Install package
+        run: python -m pip install -e ".[dev]"
+
+      - name: Tests
+        run: pytest -rs
+
+      - name: Smoke-test CLI
+        run: |
+          circuitropy doctor
+          circuitropy analyze tests/fixtures/half_adder.v | tee analyze.txt
+          grep -q '^entropy: 3\.754888 bits' analyze.txt
+
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          python -m pip install -e ".[docs]"
+          mkdocs build --strict -f documentation/mkdocs.yml
+
+  package:
+    name: Package
+    uses: ./.github/workflows/build.yml
