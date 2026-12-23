@@ -12,16 +12,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .._platform import executable_name
+from .._platform import binary_path, build_hint
 
 Overview = dict[str, Any]
 
 _ENV_BIN = "CIRCUITROPY_EODO_BIN"
-
-_TARGET_DIR = Path(__file__).resolve().parents[1] / "eo_do_rs" / "target"
-_BIN_CANDIDATES = tuple(
-    _TARGET_DIR / profile / executable_name("eo_do_rs") for profile in ("release", "debug")
-)
 
 
 class RustBinaryUnavailable(RuntimeError):
@@ -40,14 +35,13 @@ def locate_binary() -> Path:
             f"{_ENV_BIN}={override!r} does not point to an executable file"
         )
 
-    for candidate in _BIN_CANDIDATES:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
+    candidate = binary_path("eo_do_rs", "eo_do_rs", profiles=("release", "debug"))
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
 
     raise RustBinaryUnavailable(
-        "eo_do_rs binary not found. Build it with:\n"
-        "  (cd circuitropy/eo_do_rs && cargo build --release)\n"
-        f"or set {_ENV_BIN}=/path/to/eo_do_rs."
+        f"eo_do_rs binary not found. {build_hint('eo_do_rs')}\n"
+        f"Or set {_ENV_BIN}=/path/to/eo_do_rs."
     )
 
 

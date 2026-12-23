@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 
 from . import __version__
+from ._platform import build_hint
 from .circuitropy import Circuitropy
 
 
@@ -442,8 +443,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         _doctor_line(
             "fail",
             "circuit_sim binary",
-            f"not found at {iron_binary} — build with: "
-            "cd circuitropy/iron_circuit_sim && cargo build --release",
+            f"not found at {iron_binary}. {build_hint('iron_circuit_sim')}",
         )
         failures += 1
 
@@ -656,6 +656,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):  # Redirected Windows output cannot encode ✓/✗.
+        sys.stdout.reconfigure(errors="replace")
     try:
         return int(args.func(args))
     except (OSError, ValueError, RuntimeError, ImportError) as exc:

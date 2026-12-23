@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ._platform import build_hint
 from .entropy_state import clear_saved_entropy
 from .generate_overview import _state_overview
 from .iron_server import _BINARY, IronSimError, shared_server
@@ -26,7 +27,7 @@ def _check_binary() -> None:
     if not _BINARY.exists():
         raise FileNotFoundError(
             f"circuit_sim binary not found at {_BINARY}. "
-            "Run: cd circuitropy/iron_circuit_sim && cargo build --release"
+            f"{build_hint('iron_circuit_sim')}"
         )
 
 

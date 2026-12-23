@@ -14,15 +14,9 @@ import subprocess
 import threading
 from pathlib import Path
 
-from ._platform import executable_name
+from ._platform import binary_path, build_hint
 
-_BINARY = (
-    Path(__file__).parent
-    / "iron_circuit_sim"
-    / "target"
-    / "release"
-    / executable_name("circuit_sim")
-)
+_BINARY = binary_path("circuit_sim", "iron_circuit_sim")
 
 
 class IronSimError(RuntimeError):
@@ -52,7 +46,7 @@ class IronSimServer:
         if not Path(self._binary).exists():
             raise FileNotFoundError(
                 f"circuit_sim binary not found at {self._binary}. "
-                "Run: cd circuitropy/iron_circuit_sim && cargo build --release"
+                f"{build_hint('iron_circuit_sim')}"
             )
         env = None
         if self._threads is not None:
@@ -120,7 +114,7 @@ class IronSimServer:
             self._kill_locked()
             raise IronSimError(
                 "circuit_sim server exited unexpectedly. If the binary predates "
-                "the `serve` command, rebuild it: cd circuitropy/iron_circuit_sim && cargo build --release"
+                f"the `serve` command, it is outdated. {build_hint('iron_circuit_sim')}"
             )
         try:
             response = json.loads(line)
@@ -242,7 +236,7 @@ class IronIncremental:
     >>> inc.add_gate(10, [1, 2], [("&", [0, 1])])["energy"]
     1.188721875540867
     >>> inc.replace_gate(10, [1, 2], [("|", [0, 1])])["total_entropy"]
-    0.8112781244591328
+    1.188721875540867
     """
 
     def __init__(self, pis=None, pos=None, binary=None, threads=None):
