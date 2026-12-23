@@ -11,8 +11,9 @@ Subcommands
 - ``visualize``  render the circuit DAG or its energy-by-level profile
 - ``doctor``     diagnose the local installation and its backends
 
-Inputs may be Verilog netlists (``.v``/``.sv``) or Circuitropy JSON circuit
-documents (``.json``, any known schema version).
+Inputs may be Verilog netlists (``.v``/``.sv``), Circuitropy JSON circuit
+documents (``.json``, any known schema version) or, when ABC is installed,
+binary AIGER netlists (``.aig``).
 """
 
 from __future__ import annotations
@@ -23,22 +24,35 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
 from . import __version__
+from ._platform import build_hint
 from .circuitropy import Circuitropy
 
 
 def _load_circuit(path: str) -> Circuitropy:
+    """Import a circuit file, picking the reader from its extension."""
     file_path = Path(path)
     if not file_path.is_file():
         raise FileNotFoundError(f"Input file not found: {file_path}")
     if file_path.suffix.lower() == ".json":
         return Circuitropy.from_json(file_path)
+    if file_path.suffix.lower() in {".aig", ".aag"}:
+        from .abc_integration import read_aiger
+
+        return read_aiger(file_path)
     return Circuitropy(str(file_path))
+
+
+def _compute_entropy(circuit: Circuitropy, args: argparse.Namespace) -> float:
+    return circuit.update_entropy(
+        chunks=args.chunks, parallel_chunks=args.parallel_chunks, gpu=args.gpu
+    )
 
 
 def _metrics(circuit: Circuitropy) -> dict[str, int]:
@@ -68,9 +82,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     entropy = None
     if args.entropy:
         started = time.perf_counter()
-        entropy = circuit.update_entropy(
-            chunks=args.chunks, parallel_chunks=args.parallel_chunks
-        )
+        entropy = _compute_entropy(circuit, args)
         elapsed = time.perf_counter() - started
 
     if args.json:
@@ -86,7 +98,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             print(f"entropy: {entropy:.6f} bits  ({elapsed:.3f}s)")
     if args.output:
         _write_output(circuit, args.output)
-        print(f"written: {args.output}")
+        # Keep stdout parseable under --json.
+        print(f"written: {args.output}", file=sys.stderr if args.json else sys.stdout)
     return 0
 
 
@@ -99,9 +112,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         metrics = _metrics(circuit)
         entropy = None
         if args.entropy:
-            entropy = circuit.update_entropy(
-                chunks=args.chunks, parallel_chunks=args.parallel_chunks
-            )
+            entropy = _compute_entropy(circuit, args)
         rows.append((Path(path).name, metrics, entropy))
 
     header = f"{'circuit':<32} {'nodes':>8} {'depth':>7} {'inputs':>7} {'outputs':>8}"
@@ -140,34 +151,33 @@ def cmd_optimize(args: argparse.Namespace) -> int:
 
     circuit = _load_circuit(args.input)
 
-    if args.pipeline:
-        pipeline, context = Pipeline.from_config_file(args.pipeline)
-        context.compute_entropy = context.compute_entropy or args.entropy
-    elif args.backend == "abc":
+    if args.backend == "abc" and not args.pipeline:
         from .abc_integration import abc_trajectory
 
-        script = args.script or "balance; rewrite; balance"
         report = abc_trajectory(
             circuit,
-            script,
+            args.script or "balance; rewrite; balance",
             compute_entropy=args.entropy,
             entropy_chunks=args.chunks,
             parallel_chunks=args.parallel_chunks,
+            gpu=args.gpu,
         )
-        print(report.format_table())
-        if args.output:
-            _write_output(report.final_circuit, args.output)
-            print(f"written: {args.output}")
-        return 0
     else:
-        pipeline = Pipeline([args.method])
-        context = OptimizationContext(
-            compute_entropy=args.entropy,
-            entropy_chunks=args.chunks,
-            parallel_chunks=args.parallel_chunks,
-        )
+        if args.pipeline:
+            pipeline, context = Pipeline.from_config_file(args.pipeline)
+            context.compute_entropy = context.compute_entropy or args.entropy
+            if args.gpu is not None:
+                context.gpu = args.gpu
+        else:
+            pipeline = Pipeline([args.method])
+            context = OptimizationContext(
+                compute_entropy=args.entropy,
+                entropy_chunks=args.chunks,
+                parallel_chunks=args.parallel_chunks,
+                gpu=args.gpu,
+            )
+        report = pipeline.run(circuit, context)
 
-    report = pipeline.run(circuit, context)
     print(report.format_table())
     if args.output:
         _write_output(report.final_circuit, args.output)
@@ -268,9 +278,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
                     )
                     metrics = _metrics(variant)
                     entropy_started = time.perf_counter()
-                    energy = variant.update_entropy(
-                        chunks=args.chunks, parallel_chunks=args.parallel_chunks
-                    )
+                    energy = _compute_entropy(variant, args)
                     entropy_time_s = time.perf_counter() - entropy_started
                     image_path = ""
                     if images_dir is not None:
@@ -329,6 +337,7 @@ def cmd_visualize(args: argparse.Namespace) -> int:
         circuit.plot_entropy_by_level(
             output,
             level_window=args.level_window,
+            gpu=args.gpu,
         )
     print(f"written: {output}")
     return 0
@@ -342,6 +351,33 @@ def _doctor_line(status: str, label: str, detail: str = "") -> None:
     if detail:
         line += f": {detail}"
     print(line)
+
+
+def _doctor_gpu(iron_binary: Path) -> None:
+    """Report the video card the simulator would use. Not having one is fine."""
+    try:
+        listing = subprocess.run(
+            [str(iron_binary), "devices"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _doctor_line("warn", "GPU (optional)", str(exc))
+        return
+    adapters = [
+        line.strip()
+        for line in listing.stdout.splitlines()
+        if line.lstrip().startswith("[")
+    ]
+    # The simulator only picks a software adapter by itself as a last resort.
+    hardware = [line for line in adapters if "· Cpu ·" not in line]
+    if hardware:
+        _doctor_line("ok", "GPU (optional)", hardware[0].split("] ", 1)[1])
+    else:
+        _doctor_line("skip", "GPU (optional)", "no usable adapter, simulating on the CPU")
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -397,17 +433,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     _doctor_line("ok", "EO/DO backend", f"{selected} (CIRCUITROPY_EODO_BACKEND={backend_env})")
 
     # Entropy simulator
-    from .update_entropy import _BINARY as iron_binary
+    from .iron_server import _BINARY as iron_binary
 
     iron_available = iron_binary.is_file() and os.access(iron_binary, os.X_OK)
     if iron_available:
         _doctor_line("ok", "circuit_sim binary", str(iron_binary))
+        _doctor_gpu(iron_binary)
     else:
         _doctor_line(
             "fail",
             "circuit_sim binary",
-            f"not found at {iron_binary} — build with: "
-            "cd circuitropy/iron_circuit_sim && cargo build --release",
+            f"not found at {iron_binary}. {build_hint('iron_circuit_sim')}",
         )
         failures += 1
 
@@ -474,6 +510,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- parser
 
+def _add_gpu_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--gpu",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Always / never simulate on the video card "
+        "(default: whenever it is faster; results are identical).",
+    )
+
+
 def _add_entropy_options(parser: argparse.ArgumentParser, default: bool) -> None:
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
@@ -501,6 +547,7 @@ def _add_entropy_options(parser: argparse.ArgumentParser, default: bool) -> None
         default=2,
         help="Chunks simulated concurrently (default: 2).",
     )
+    _add_gpu_option(parser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -515,7 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze = subparsers.add_parser(
         "analyze", help="Show metrics (and optional entropy) of one netlist."
     )
-    analyze.add_argument("input", help="Verilog (.v/.sv) or circuit JSON file.")
+    analyze.add_argument("input", help="Verilog (.v/.sv), circuit JSON or AIGER (.aig, needs ABC) file.")
     analyze.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     analyze.add_argument("-o", "--output", help="Also export the circuit (.json/.v).")
     _add_entropy_options(analyze, default=True)
@@ -571,6 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
     batch.add_argument(
         "--image-orientation", choices=("horizontal", "vertical"), default="horizontal"
     )
+    _add_gpu_option(batch)
     batch.set_defaults(func=cmd_batch)
 
     visualize = subparsers.add_parser(
@@ -594,6 +642,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("START", "END"),
         help="Restrict rendering to a level range.",
     )
+    _add_gpu_option(visualize)
     visualize.set_defaults(func=cmd_visualize)
 
     doctor = subparsers.add_parser(
@@ -607,9 +656,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):  # Redirected Windows output cannot encode ✓/✗.
+        sys.stdout.reconfigure(errors="replace")
     try:
         return int(args.func(args))
-    except (FileNotFoundError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

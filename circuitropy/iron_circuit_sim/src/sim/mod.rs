@@ -6,4 +6,5 @@ pub mod chunk;
 pub mod full;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod schedule;
 pub mod shared;

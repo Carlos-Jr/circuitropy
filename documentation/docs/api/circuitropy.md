@@ -62,7 +62,7 @@ Accepted methods:
 - `DEPTH_ORIENTED`
 
 The transformation runs through the `eo_do_rs` Rust binary
-(`circuitropy/eo_do_rs/target/release/eo_do_rs`), parallelized with `rayon`.
+(`circuitropy/eo_do_rs/target/release/eo_do_rs`).
 Build it once with `RUSTFLAGS="-C target-cpu=native" cargo build --release`
 inside `circuitropy/eo_do_rs/`.
 If the binary is missing, `apply()` falls back to the Python reference
@@ -70,33 +70,30 @@ implementation and emits a `RuntimeWarning`. See
 [Apply Optimizations](../guides/optimization.md) for the
 `CIRCUITROPY_EODO_BACKEND` and `CIRCUITROPY_EODO_BIN` environment variables.
 
-## `update_entropy(chunks=2, parallel_chunks=2, gpu=False)`
+## `update_entropy(chunks=2, parallel_chunks=2, save_entropy=False, entropy_dir=None, gpu=None)`
 
 Computes total circuit entropy in bits, stores it in `self.entropy`, and returns
 the value.
 
 ```python
-energy = tb.update_entropy(chunks=2, parallel_chunks=2)
+energy = tb.update_entropy()
 ```
 
-Without `save_entropy`, the simulation runs on a persistent `circuit_sim serve`
-process (no process spawn, no temporary files; results are identical). Set
-`CIRCUITROPY_NO_SERVER=1` to force the legacy subprocess path.
+The simulation runs on the video card whenever that is expected to be faster,
+and on the CPU otherwise. `gpu=True` requires the video card and `gpu=False`
+rules it out; the result is bit-identical in every case. See
+[Shannon Entropy](../guides/entropy.md#running-on-the-video-card).
 
-Use `chunks=None` to force full mode when the circuit is small enough.
-Pass `save_entropy=True` in chunk mode to keep binary partials for later local
-gate queries:
+It normally runs on a persistent `circuit_sim serve` process, with no process
+spawn and no temporary files. `chunks` and `parallel_chunks` only apply when the
+run is split into processes instead: with `save_entropy=True`, or with
+`CIRCUITROPY_NO_SERVER=1` in the environment.
 
-```python
-tb.update_entropy(chunks=8, save_entropy=True)
-```
-
-Pass `gpu=True` to sweep the whole truth table on the video card instead, with
-bit-identical counts and roughly 9–16× less runtime past ~18 PIs — see
-[Shannon Entropy](../guides/entropy.md#gpu-mode):
+Pass `save_entropy=True` to keep binary partials for later local gate queries,
+in `entropy_dir` or in a temporary directory:
 
 ```python
-energy = tb.update_entropy(gpu=True)
+tb.update_entropy(chunks=2, save_entropy=True)
 ```
 
 ## `energy_in(gate_id, detailed=False)`
@@ -116,20 +113,21 @@ This method requires saved partials from a previous
 not run a new simulation or generate partials automatically.
 
 ```python
-tb.update_entropy(chunks=8, save_entropy=True)
-gate_energy = tb.energy_in(42)
-details = tb.energy_in(42, detailed=True)
+tb.update_entropy(chunks=2, save_entropy=True)
+gate_energy = tb.energy_in(2)
+details = tb.energy_in(2, detailed=True)
 ```
 
 With `detailed=False`, the return value is a `float`. With `detailed=True`, the
 return value includes `input_entropy`, `output_entropy`, `energy`, gate metadata,
 chunk metadata, and the saved partial paths.
 
-## `gate_energies(detailed=False)`
+## `gate_energies(detailed=False, gpu=None)`
 
 Simulates once on the persistent server and returns the entropic energy of
 **every** gate — no partial files and no per-gate re-simulation. Also refreshes
-`self.entropy` with the total of the same run.
+`self.entropy` with the total of the same run. `gpu` works as in
+`update_entropy()`.
 
 ```python
 energies = tb.gate_energies()                # {gate_id: energy}
@@ -138,7 +136,7 @@ details = tb.gate_energies(detailed=True)    # {gate_id: {"energy", "input_entro
                                              #   "n_outputs", "total"}}
 ```
 
-## `entropy_by_level(energies=None, as_arrays=False)`
+## `entropy_by_level(energies=None, as_arrays=False, gpu=None)`
 
 Aggregates per-gate entropy loss by topological level from a single
 simulation (via `gate_energies()`), or from precomputed `energies`.
@@ -187,6 +185,7 @@ Parameters:
 | `level_window` | Optional `[start, end]` list to limit displayed levels (view only). |
 | `energies` | Optional precomputed per-gate energies (see `entropy_by_level`). |
 | `figsize`, `dpi`, `title` | Figure size, resolution, and custom title. |
+| `gpu` | Where to simulate, as in `update_entropy`. |
 
 ## `incremental(threads=None)`
 
@@ -205,9 +204,10 @@ inc.energies(); inc.total_entropy(); inc.check()
 circuit = inc.overview()
 ```
 
-## `visualize_dag(output_path, orientation="horizontal", level_window=None)`
+## `visualize_dag(output_path, orientation="horizontal", level_window=None, figsize=(14.0, 8.0), dpi=180)`
 
-Generates a PNG image of the DAG.
+Draws the DAG. The extension of `output_path` picks the format (`.png`, `.svg`,
+`.pdf`, …).
 
 ```python
 tb.visualize_dag(
@@ -224,6 +224,7 @@ Parameters:
 | `output_path` | Output image path. |
 | `orientation` | `"horizontal"` or `"vertical"`. |
 | `level_window` | Optional `[start, end]` list to limit displayed levels. |
+| `figsize`, `dpi` | Figure size in inches and resolution. |
 
 ## `write_json(output_path)` / `to_json(output_path=None, *, network_type=..., metadata=None)`
 

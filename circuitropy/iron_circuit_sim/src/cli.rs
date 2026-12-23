@@ -2,8 +2,21 @@
 //! Entradas: `std::env::args()` com parametros de simulacao ou merge.
 //! Saidas: `Command`, `SimArgs` ou `MergeArgs` prontos para a camada de aplicacao.
 
-use std::env;
+use std::str::FromStr;
 
+use crate::api::SimMode;
+
+const USAGE: &str = "\
+Usage:
+  circuit_sim <input.json|.aig|.aag> [-o out.txt] [--no-report] [--json]
+              [--mode auto|cpu|full|chunk|gpu] [--start <u64>] [--count <u64>]
+              [--block-size <u64>] [--binary <partial.bin>]
+  circuit_sim merge <p1.bin> [p2.bin …] [-o out.txt] [--json]
+  circuit_sim energy <gate_id> <p1.bin> [p2.bin …] [--json]
+  circuit_sim devices
+  circuit_sim serve";
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Sim(SimArgs),
     Merge(MergeArgs),
@@ -13,186 +26,167 @@ pub enum Command {
     Devices,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SimulationMode {
-    Auto,
-    Full,
-    Chunk,
-    Gpu,
-}
-
+#[derive(Debug, PartialEq, Eq)]
 pub struct SimArgs {
     pub input: String,
     pub output: String,
     pub no_report: bool,
+    /// Print the summary as JSON, with the entropy in full precision.
+    pub json: bool,
     pub binary_out: Option<String>,
-    pub mode: SimulationMode,
+    pub mode: SimMode,
     pub start: Option<u64>,
     pub count: Option<u64>,
     pub block_size: Option<u64>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct MergeArgs {
     pub partials: Vec<String>,
     pub output: String,
+    pub json: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct EnergyArgs {
     pub gate_id: u32,
     pub partials: Vec<String>,
     pub json: bool,
 }
 
-impl SimulationMode {
-    fn parse(raw: &str) -> Self {
-        match raw {
-            "auto" => Self::Auto,
-            "full" => Self::Full,
-            "chunk" => Self::Chunk,
-            "gpu" => Self::Gpu,
-            other => {
-                eprintln!(
-                    "Invalid value for --mode: {} (expected auto, full, chunk, or gpu)",
-                    other
-                );
-                std::process::exit(1);
-            }
-        }
+/// Parse the process arguments, or print what is wrong with them and exit.
+pub fn parse_args() -> Command {
+    parse(std::env::args().skip(1)).unwrap_or_else(|message| {
+        eprintln!("{}", message);
+        std::process::exit(1);
+    })
+}
+
+/// Parse the arguments that follow the program name.
+pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let first = args.next().ok_or(USAGE)?;
+    match first.as_str() {
+        "serve" => Ok(Command::Serve),
+        "devices" => Ok(Command::Devices),
+        "merge" => parse_merge(args).map(Command::Merge),
+        "energy" => parse_energy(args).map(Command::Energy),
+        "-h" | "--help" => Err(USAGE.to_string()),
+        _ => parse_sim(first, args).map(Command::Sim),
     }
 }
 
-pub fn parse_args() -> Command {
-    let args: Vec<String> = env::args().collect();
-
-    if args.len() < 2 {
-        eprintln!(
-            "Usage:\n  circuit_sim <input.json|.aig|.aag> [-o out.txt] [--no-report] [--mode auto|full|chunk|gpu]\n             \
-             [--start <u64>] [--count <u64>] [--block-size <u64>] [--binary <partial.bin>]\n  \
-             circuit_sim merge <p1.bin> [p2.bin …] [-o out.txt]\n  \
-             circuit_sim energy <gate_id> <p1.bin> [p2.bin …] [--json]\n  \
-             circuit_sim devices\n  \
-             circuit_sim serve"
-        );
-        std::process::exit(1);
-    }
-
-    if args[1] == "serve" {
-        return Command::Serve;
-    }
-
-    if args[1] == "devices" {
-        return Command::Devices;
-    }
-
-    if args[1] == "merge" {
-        let mut partials = Vec::new();
-        let mut output = String::from("merged.txt");
-        let mut i = 2usize;
-        while i < args.len() {
-            match args[i].as_str() {
-                "-o" | "--output" => {
-                    i += 1;
-                    output = args[i].clone();
-                }
-                p => partials.push(p.to_string()),
-            }
-            i += 1;
-        }
-        if partials.is_empty() {
-            eprintln!("merge: no partial files specified");
-            std::process::exit(1);
-        }
-        return Command::Merge(MergeArgs { partials, output });
-    }
-
-    if args[1] == "energy" {
-        if args.len() < 4 {
-            eprintln!("energy: expected <gate_id> and at least one partial file");
-            std::process::exit(1);
-        }
-        let gate_id = args[2]
-            .parse::<u32>()
-            .expect("energy: <gate_id> must be u32");
-        let mut partials = Vec::new();
-        let mut json = false;
-        let mut i = 3usize;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--json" => json = true,
-                p => partials.push(p.to_string()),
-            }
-            i += 1;
-        }
-        if partials.is_empty() {
-            eprintln!("energy: no partial files specified");
-            std::process::exit(1);
-        }
-        return Command::Energy(EnergyArgs {
-            gate_id,
-            partials,
-            json,
-        });
-    }
-
-    let input = args[1].clone();
-    let mut output = String::from("states.txt");
-    let mut no_report = false;
-    let mut binary_out: Option<String> = None;
-    let mut mode = SimulationMode::Auto;
-    let mut start: Option<u64> = None;
-    let mut count: Option<u64> = None;
-    let mut block_size: Option<u64> = None;
-
-    let mut i = 2usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" | "--output" => {
-                i += 1;
-                output = args[i].clone();
-            }
-            "--no-report" => {
-                no_report = true;
-            }
-            "--binary" => {
-                i += 1;
-                binary_out = Some(args[i].clone());
-            }
-            "--mode" => {
-                i += 1;
-                mode = SimulationMode::parse(&args[i]);
-            }
-            "--start" => {
-                i += 1;
-                start = Some(args[i].parse::<u64>().expect("--start must be u64"));
-            }
-            "--count" => {
-                i += 1;
-                count = Some(args[i].parse::<u64>().expect("--count must be u64"));
-            }
-            "--block-size" => {
-                i += 1;
-                block_size = Some(
-                    args[i]
-                        .parse::<u64>()
-                        .expect("--block-size must be u64"),
-                );
-            }
-            other => {
-                eprintln!("Unknown argument: {}", other);
-                std::process::exit(1);
-            }
-        }
-        i += 1;
-    }
-
-    Command::Sim(SimArgs {
+fn parse_sim(input: String, mut args: impl Iterator<Item = String>) -> Result<SimArgs, String> {
+    let mut sim = SimArgs {
         input,
-        output,
-        no_report,
-        binary_out,
-        mode,
-        start,
-        count,
-        block_size,
-    })
+        output: String::from("states.txt"),
+        no_report: false,
+        json: false,
+        binary_out: None,
+        mode: SimMode::Auto,
+        start: None,
+        count: None,
+        block_size: None,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-o" | "--output" => sim.output = value(&arg, &mut args)?,
+            "--no-report" => sim.no_report = true,
+            "--json" => sim.json = true,
+            "--binary" => sim.binary_out = Some(value(&arg, &mut args)?),
+            "--mode" => sim.mode = SimMode::parse(&value(&arg, &mut args)?)?,
+            "--start" => sim.start = Some(number(&arg, &value(&arg, &mut args)?)?),
+            "--count" => sim.count = Some(number(&arg, &value(&arg, &mut args)?)?),
+            "--block-size" => sim.block_size = Some(number(&arg, &value(&arg, &mut args)?)?),
+            other => return Err(format!("Unknown argument: {}", other)),
+        }
+    }
+    Ok(sim)
+}
+
+fn parse_merge(mut args: impl Iterator<Item = String>) -> Result<MergeArgs, String> {
+    let mut merge = MergeArgs {
+        partials: Vec::new(),
+        output: String::from("merged.txt"),
+        json: false,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-o" | "--output" => merge.output = value(&arg, &mut args)?,
+            "--json" => merge.json = true,
+            _ => merge.partials.push(arg),
+        }
+    }
+    if merge.partials.is_empty() {
+        return Err(String::from("merge: no partial files specified"));
+    }
+    Ok(merge)
+}
+
+fn parse_energy(mut args: impl Iterator<Item = String>) -> Result<EnergyArgs, String> {
+    let gate_id = value("energy <gate_id>", &mut args)?;
+    let mut energy = EnergyArgs {
+        gate_id: number("energy <gate_id>", &gate_id)?,
+        partials: Vec::new(),
+        json: false,
+    };
+    for arg in args {
+        match arg.as_str() {
+            "--json" => energy.json = true,
+            _ => energy.partials.push(arg),
+        }
+    }
+    if energy.partials.is_empty() {
+        return Err(String::from("energy: no partial files specified"));
+    }
+    Ok(energy)
+}
+
+fn value(option: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
+    args.next()
+        .ok_or_else(|| format!("{} requires a value", option))
+}
+
+fn number<T: FromStr>(option: &str, raw: &str) -> Result<T, String> {
+    raw.parse()
+        .map_err(|_| format!("{}: '{}' is not a valid number", option, raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_line(line: &str) -> Result<Command, String> {
+        parse(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn simulation_options_are_read() {
+        let command = parse_line("c.json --mode gpu --start 4 --count 8 --json -o x.txt").unwrap();
+        let Command::Sim(sim) = command else {
+            panic!("expected a simulation");
+        };
+        assert_eq!(sim.input, "c.json");
+        assert_eq!(sim.mode, SimMode::Gpu);
+        assert_eq!((sim.start, sim.count, sim.block_size), (Some(4), Some(8), None));
+        assert_eq!(sim.output, "x.txt");
+        assert!(sim.json && !sim.no_report);
+    }
+
+    #[test]
+    fn malformed_arguments_are_errors_instead_of_panics() {
+        for (line, expected) in [
+            ("", "Usage:"),
+            ("c.json --count", "--count requires a value"),
+            ("c.json --count ten", "'ten' is not a valid number"),
+            ("c.json --mode warp", "Invalid mode: warp"),
+            ("c.json --frobnicate", "Unknown argument"),
+            ("merge -o out.txt", "no partial files"),
+            ("energy x p.bin", "'x' is not a valid number"),
+            ("energy 3", "no partial files"),
+        ] {
+            let error = parse_line(line).unwrap_err();
+            assert!(error.contains(expected), "{:?} gave {:?}", line, error);
+        }
+    }
 }

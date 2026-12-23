@@ -1,146 +1,369 @@
-//! Objetivo: portar para Rust os algoritmos de cadeia de fanout EO/DO aplicados ao overview.
-//! Entradas: `Overview` com PIs, POs e nodes validados; politica de selecao (EO ou DO).
-//! Saidas: `Overview` mutado com a cadeia aplicada, niveis e suporte recalculados em paralelo.
+//! Objetivo: aplicar os algoritmos de cadeia de fanout EO/DO ao overview de um circuito.
+//! Entradas: `Overview` com PIs, POs e nodes; politica de selecao (EO ou DO).
+//! Saidas: `Overview` com a cadeia aplicada, niveis e suporte recalculados.
+//!
+//! O resultado e identico ao de `optimization_methods/eo_do.py`, a implementacao
+//! de referencia em Python; `tests/test_eo_do.py` compara as duas.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
-
-use rayon::prelude::*;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use crate::model::{FanoutEntry, Node, Overview, SUPPORTED_OPS, WIRE_OP};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Which consumers of a signal join its chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
+    /// One consumer per level, and only while the circuit gets no deeper.
     DepthOriented,
+    /// Every consumer, whatever that does to the depth.
     EnergyOriented,
 }
 
-type NodeMap = BTreeMap<u32, Node>;
-type ChildrenIndex = BTreeMap<(u32, u32), BTreeSet<u32>>;
-type NodeChildren = BTreeMap<u32, BTreeSet<u32>>;
-type NodePreds = BTreeMap<u32, BTreeSet<u32>>;
+/// One output of a PI or node: `(id, output index)`.
+type SourceRef = (u32, u32);
 
+/// Rewire `overview` so that signals with several consumers are forwarded from
+/// one consumer to the next instead of being broadcast.
+///
+/// On error the overview is left without nodes and must be discarded.
 pub fn apply(overview: &mut Overview, policy: Policy) -> Result<(), String> {
-    let preserve_depth = policy == Policy::DepthOriented;
+    let nodes = std::mem::take(&mut overview.nodes);
+    let mut graph = Graph::new(&overview.pis, &overview.pos, nodes)?;
+    // The declared depth, not the recomputed one, is the budget.
+    let max_depth = match policy {
+        Policy::DepthOriented => graph.nodes.iter().map(|n| n.level).max(),
+        Policy::EnergyOriented => None,
+    };
+    let fanouts = graph.consumers_by_source(&overview.pis);
+    graph.recompute_levels()?;
 
-    let pis = overview.pis.clone();
-    let pos = overview.pos.clone();
-
-    let taken_nodes = std::mem::take(&mut overview.nodes);
-
-    validate_nodes_parallel(&taken_nodes)?;
-
-    let mut node_by_id: NodeMap = BTreeMap::new();
-    for n in taken_nodes {
-        if node_by_id.insert(n.id, n).is_some() {
-            return Err(format!("Duplicated node id in overview"));
+    for (source, mut consumers) in fanouts {
+        loop {
+            let chain = graph.select(&consumers, policy);
+            if chain.len() <= 1 || !graph.try_chain(source, &chain, max_depth)? {
+                break;
+            }
+            consumers.retain(|consumer| !chain.contains(consumer));
         }
     }
 
-    let pi_set: BTreeSet<u32> = pis.iter().copied().collect();
-    for &pi in &pis {
-        if node_by_id.contains_key(&pi) {
+    graph.recompute_levels()?;
+    graph.recompute_support(&overview.pis);
+    overview.nodes = graph.nodes;
+    Ok(())
+}
+
+/// The circuit indexed for rewiring. Nodes are sorted by id and referred to by
+/// position, so ordering positions is the same as ordering ids.
+struct Graph {
+    nodes: Vec<Node>,
+    position: HashMap<u32, usize>,
+    pis: HashSet<u32>,
+    /// Nodes each node reads, without repetition.
+    predecessors: Vec<BTreeSet<usize>>,
+    /// Nodes that read each node.
+    successors: Vec<BTreeSet<usize>>,
+    /// Highest level, valid after `recompute_levels`.
+    depth: u32,
+}
+
+/// What [`Graph::try_chain`] needs to take a chain back.
+struct Undo {
+    nodes: Vec<(usize, Node)>,
+    levels: Vec<(usize, u32)>,
+}
+
+impl Graph {
+    fn new(pis: &[u32], pos: &[u32], mut nodes: Vec<Node>) -> Result<Self, String> {
+        for node in &nodes {
+            validate_node(node)?;
+        }
+        nodes.sort_by_key(|n| n.id);
+        if let Some(pair) = nodes.windows(2).find(|pair| pair[0].id == pair[1].id) {
+            return Err(format!("Duplicated node id in overview: {}", pair[0].id));
+        }
+        let position: HashMap<u32, usize> =
+            nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+        if let Some(pi) = pis.iter().find(|pi| position.contains_key(pi)) {
             return Err(format!("Primary inputs and nodes share IDs: {}", pi));
         }
-    }
-    for &po in &pos {
-        if !pi_set.contains(&po) && !node_by_id.contains_key(&po) {
+        let pis: HashSet<u32> = pis.iter().copied().collect();
+        let driven = |id: &u32| pis.contains(id) || position.contains_key(id);
+        if let Some(po) = pos.iter().find(|po| !driven(po)) {
             return Err(format!("Overview output id has no source signal: {}", po));
         }
+
+        let mut graph = Self {
+            predecessors: vec![BTreeSet::new(); nodes.len()],
+            successors: vec![BTreeSet::new(); nodes.len()],
+            nodes,
+            position,
+            pis,
+            depth: 0,
+        };
+        for i in 0..graph.nodes.len() {
+            graph.refresh_edges(i)?;
+        }
+        Ok(graph)
     }
 
-    let max_allowed_depth = if preserve_depth {
-        Some(current_depth(&node_by_id))
-    } else {
-        None
-    };
-
-    let mut children_index = build_children_index(&pis, &node_by_id);
-    let ordered_source_refs = sorted_source_refs(&children_index, &node_by_id);
-
-    let (mut current, mut node_children, mut node_preds) =
-        rebuild_level_state(&pis, &mut node_by_id);
-
-    for source_ref in ordered_source_refs {
-        let mut used_children: BTreeSet<u32> = BTreeSet::new();
-
-        loop {
-            let ordered_choices =
-                collect_ordered_choices(&source_ref, &children_index, &node_by_id, &used_children, policy);
-
-            if ordered_choices.len() <= 1 {
-                break;
-            }
-
-            let snapshot = if preserve_depth {
-                Some(snapshot_nodes(&ordered_choices, &node_by_id))
-            } else {
-                None
-            };
-
-            let (changed, rewired) = make_chain(&source_ref, &ordered_choices, &mut node_by_id);
-
-            if !changed {
-                for id in &ordered_choices {
-                    used_children.insert(*id);
+    /// Every signal that may feed a chain with the nodes that read it, deepest
+    /// signals first. Wire outputs only forward another signal, so they start no
+    /// chain of their own.
+    fn consumers_by_source(&self, pis: &[u32]) -> Vec<(SourceRef, Vec<usize>)> {
+        let mut consumers: HashMap<SourceRef, Vec<usize>> =
+            pis.iter().map(|&pi| ((pi, 0), Vec::new())).collect();
+        for node in &self.nodes {
+            for (output, fo) in node.fanout.iter().enumerate() {
+                if fo.op != WIRE_OP {
+                    consumers.insert((node.id, output as u32), Vec::new());
                 }
-                break;
-            }
-
-            refresh_dependency_index_for_nodes(
-                &rewired,
-                &pis,
-                &node_by_id,
-                &mut node_children,
-                &mut node_preds,
-            );
-            current = propagate_levels(&rewired, &pis, &mut node_by_id, &node_children, current);
-
-            if let Some(max_d) = max_allowed_depth {
-                if current > max_d {
-                    let snap = snapshot.expect("snapshot missing for depth-preserving rollback");
-                    restore_nodes(snap, &mut node_by_id);
-                    let (c, ch, pr) = rebuild_level_state(&pis, &mut node_by_id);
-                    current = c;
-                    node_children = ch;
-                    node_preds = pr;
-                    break;
-                }
-            }
-
-            if let Some(set) = children_index.get_mut(&source_ref) {
-                for id in &rewired {
-                    set.remove(id);
-                }
-            }
-            for id in &ordered_choices {
-                used_children.insert(*id);
             }
         }
+        for (i, node) in self.nodes.iter().enumerate() {
+            for &[src, output] in &node.fanin {
+                if let Some(readers) = consumers.get_mut(&(src, output)) {
+                    // Nodes are visited in order: a repeat is always the last.
+                    if readers.last() != Some(&i) {
+                        readers.push(i);
+                    }
+                }
+            }
+        }
+
+        let level = |id: u32| self.position.get(&id).map_or(0, |&i| self.nodes[i].level);
+        let mut ordered: Vec<_> = consumers.into_iter().collect();
+        ordered.sort_by_key(|&((id, output), _)| Reverse((level(id), id, output)));
+        ordered
     }
 
-    recompute_levels_and_support(&pis, &mut node_by_id);
-
-    let mut nodes_out: Vec<Node> = node_by_id.into_values().collect();
-    nodes_out.sort_by_key(|n| n.id);
-    overview.nodes = nodes_out;
-    Ok(())
-}
-
-fn validate_nodes_parallel(nodes: &[Node]) -> Result<(), String> {
-    let errors: Vec<String> = nodes
-        .par_iter()
-        .filter_map(|node| validate_node(node).err())
-        .collect();
-    if let Some(first) = errors.into_iter().next() {
-        return Err(first);
+    /// The consumers to chain next, by level and then id.
+    fn select(&self, consumers: &[usize], policy: Policy) -> Vec<usize> {
+        let mut chain = consumers.to_vec();
+        chain.sort_by_key(|&i| (self.nodes[i].level, i));
+        if policy == Policy::DepthOriented {
+            chain.dedup_by_key(|&mut i| self.nodes[i].level);
+        }
+        chain
     }
-    Ok(())
+
+    /// Chain `chain` from `source`, unless that makes the circuit deeper than
+    /// `max_depth`. Returns whether the circuit changed.
+    fn try_chain(
+        &mut self,
+        source: SourceRef,
+        chain: &[usize],
+        max_depth: Option<u32>,
+    ) -> Result<bool, String> {
+        let saved = match max_depth {
+            Some(_) => chain.iter().map(|&i| (i, self.nodes[i].clone())).collect(),
+            None => Vec::new(),
+        };
+        let rewired = self.make_chain(source, chain);
+        for &i in &rewired {
+            self.refresh_edges(i)?;
+        }
+        let undo = Undo {
+            nodes: saved,
+            levels: self.propagate_levels(&rewired),
+        };
+
+        // Chaining never lowers a level, so only nodes that moved can set a new
+        // depth.
+        let moved = undo.levels.iter().map(|&(i, _)| self.nodes[i].level);
+        let depth = moved.fold(self.depth, u32::max);
+        if max_depth.is_some_and(|max| depth > max) {
+            self.restore(undo, &rewired)?;
+            return Ok(false);
+        }
+        self.depth = depth;
+        Ok(!rewired.is_empty())
+    }
+
+    /// Leave `chain[0]` reading `source` and make every later node read it from
+    /// a wire output of the node before. Returns the nodes that were rewired.
+    fn make_chain(&mut self, source: SourceRef, chain: &[usize]) -> Vec<usize> {
+        let mut rewired = Vec::with_capacity(chain.len());
+        // The signal to look for in the current node: the source itself in the
+        // first one, the previous node's wire in the others.
+        let mut carried = source;
+        for (step, &i) in chain.iter().enumerate() {
+            let node = &mut self.nodes[i];
+            if step > 0 {
+                for r in node.fanin.iter_mut().filter(|r| (r[0], r[1]) == source) {
+                    *r = [carried.0, carried.1];
+                }
+                merge_repeated_fanins(node);
+                rewired.push(i);
+            }
+            if step + 1 < chain.len() {
+                let input = node
+                    .fanin
+                    .iter()
+                    .position(|r| (r[0], r[1]) == carried)
+                    .expect("every chained node reads the source");
+                carried = (node.id, wire_output(node, input));
+            }
+        }
+        rewired
+    }
+
+    fn restore(&mut self, undo: Undo, rewired: &[usize]) -> Result<(), String> {
+        for (i, level) in undo.levels {
+            self.nodes[i].level = level;
+        }
+        // Restored last: the copies also carry the levels from before the chain.
+        for (i, node) in undo.nodes {
+            self.nodes[i] = node;
+        }
+        for &i in rewired {
+            self.refresh_edges(i)?;
+        }
+        Ok(())
+    }
+
+    /// Bring the dependency edges of node `i` in line with its fanin, checking
+    /// that every reference exists.
+    fn refresh_edges(&mut self, i: usize) -> Result<(), String> {
+        let node = &self.nodes[i];
+        let mut current = BTreeSet::new();
+        for &[src, output] in &node.fanin {
+            if self.pis.contains(&src) {
+                if output != 0 {
+                    return Err(format!(
+                        "Node {} references primary input {} with invalid output index {}",
+                        node.id, src, output
+                    ));
+                }
+                continue;
+            }
+            let &p = self
+                .position
+                .get(&src)
+                .ok_or_else(|| format!("Node {} references unknown fanin id: {}", node.id, src))?;
+            let n_outputs = self.nodes[p].fanout.len();
+            if output as usize >= n_outputs {
+                return Err(format!(
+                    "Node {} references node {} output index {}, but that node has only {} outputs",
+                    node.id, src, output, n_outputs
+                ));
+            }
+            current.insert(p);
+        }
+
+        let previous = std::mem::replace(&mut self.predecessors[i], current);
+        for &p in previous.difference(&self.predecessors[i]) {
+            self.successors[p].remove(&i);
+        }
+        for &p in self.predecessors[i].difference(&previous) {
+            self.successors[p].insert(i);
+        }
+        Ok(())
+    }
+
+    fn computed_level(&self, i: usize) -> u32 {
+        if self.nodes[i].fanin.is_empty() {
+            return 0;
+        }
+        let levels = self.predecessors[i].iter().map(|&p| self.nodes[p].level);
+        levels.max().unwrap_or(0) + 1
+    }
+
+    /// Update the levels downstream of `start`. Returns the previous level of
+    /// every node that moved, each listed once.
+    ///
+    /// Shallow nodes go first, so most are settled before their consumers look
+    /// at them. The order only affects speed: a node is queued again whenever
+    /// something it reads moves.
+    fn propagate_levels(&mut self, start: &[usize]) -> Vec<(usize, u32)> {
+        let mut before: HashMap<usize, u32> = HashMap::new();
+        let mut queue: BTreeSet<(u32, usize)> =
+            start.iter().map(|&i| (self.nodes[i].level, i)).collect();
+        while let Some((level, i)) = queue.pop_first() {
+            let new_level = self.computed_level(i);
+            if new_level == level {
+                continue;
+            }
+            before.entry(i).or_insert(level);
+            self.nodes[i].level = new_level;
+            queue.extend(self.successors[i].iter().map(|&s| (self.nodes[s].level, s)));
+        }
+        before.into_iter().collect()
+    }
+
+    /// Node positions with every node after the ones it reads.
+    fn topological_order(&self) -> Result<Vec<usize>, String> {
+        let mut missing: Vec<usize> = self.predecessors.iter().map(BTreeSet::len).collect();
+        let mut ready: BinaryHeap<Reverse<usize>> = (0..missing.len())
+            .filter(|&i| missing[i] == 0)
+            .map(Reverse)
+            .collect();
+        let mut order = Vec::with_capacity(missing.len());
+        while let Some(Reverse(i)) = ready.pop() {
+            order.push(i);
+            for &s in &self.successors[i] {
+                missing[s] -= 1;
+                if missing[s] == 0 {
+                    ready.push(Reverse(s));
+                }
+            }
+        }
+        if order.len() < missing.len() {
+            return Err(String::from("The circuit overview contains a cycle"));
+        }
+        Ok(order)
+    }
+
+    fn recompute_levels(&mut self) -> Result<(), String> {
+        for i in self.topological_order()? {
+            self.nodes[i].level = self.computed_level(i);
+        }
+        self.depth = self.nodes.iter().map(|n| n.level).max().unwrap_or(0);
+        Ok(())
+    }
+
+    /// Recompute `suport`: the PIs each node depends on, sorted by id. Levels
+    /// must be up to date.
+    fn recompute_support(&mut self, pis: &[u32]) {
+        let pis: Vec<u32> = pis.iter().copied().collect::<BTreeSet<u32>>().into_iter().collect();
+        let bit_of: HashMap<u32, usize> = pis.iter().enumerate().map(|(b, &pi)| (pi, b)).collect();
+        // One bit per PI, one row per node.
+        let n_words = pis.len().div_ceil(64);
+        let mut masks = vec![0u64; n_words * self.nodes.len()];
+
+        let mut order: Vec<usize> = (0..self.nodes.len()).collect();
+        order.sort_by_key(|&i| self.nodes[i].level);
+        let mut mask = vec![0u64; n_words];
+        for i in order {
+            mask.fill(0);
+            for r in &self.nodes[i].fanin {
+                if let Some(&bit) = bit_of.get(&r[0]) {
+                    mask[bit / 64] |= 1 << (bit % 64);
+                }
+            }
+            for &p in &self.predecessors[i] {
+                for (word, &other) in mask.iter_mut().zip(&masks[p * n_words..]) {
+                    *word |= other;
+                }
+            }
+            masks[i * n_words..(i + 1) * n_words].copy_from_slice(&mask);
+            self.nodes[i].suport = pis
+                .iter()
+                .enumerate()
+                .filter(|&(bit, _)| mask[bit / 64] >> (bit % 64) & 1 == 1)
+                .map(|(_, &pi)| pi)
+                .collect();
+        }
+    }
 }
 
+/// Checks that need nothing but the node itself.
 fn validate_node(node: &Node) -> Result<(), String> {
     if node.fanout.is_empty() {
-        return Err(format!("Node {} field 'fanout' must be a non-empty list", node.id));
+        return Err(format!(
+            "Node {} field 'fanout' must be a non-empty list",
+            node.id
+        ));
     }
     for (fo_idx, fo) in node.fanout.iter().enumerate() {
         if fo.input.len() != fo.invert.len() {
@@ -155,545 +378,197 @@ fn validate_node(node: &Node) -> Result<(), String> {
                 node.id, fo_idx, fo.op
             ));
         }
-        for &inv in &fo.invert {
-            if inv > 1 {
-                return Err(format!(
-                    "Node {} fanout[{}] has invalid invert flag: {}",
-                    node.id, fo_idx, inv
-                ));
-            }
+        if let Some(flag) = fo.invert.iter().find(|&&flag| flag > 1) {
+            return Err(format!(
+                "Node {} fanout[{}] has invalid invert flag: {}",
+                node.id, fo_idx, flag
+            ));
         }
-        for &idx in &fo.input {
-            if idx >= node.fanin.len() {
-                return Err(format!(
-                    "Node {} fanout[{}] references invalid fanin index",
-                    node.id, fo_idx
-                ));
-            }
+        if fo.input.iter().any(|&idx| idx >= node.fanin.len()) {
+            return Err(format!(
+                "Node {} fanout[{}] references invalid fanin index",
+                node.id, fo_idx
+            ));
         }
     }
     Ok(())
 }
 
-fn current_depth(node_by_id: &NodeMap) -> u32 {
-    node_by_id.values().map(|n| n.level).max().unwrap_or(0)
-}
-
-fn source_level(source_ref: &(u32, u32), node_by_id: &NodeMap) -> u32 {
-    match node_by_id.get(&source_ref.0) {
-        Some(n) => n.level,
-        None => 0,
-    }
-}
-
-fn build_children_index(pis: &[u32], node_by_id: &NodeMap) -> ChildrenIndex {
-    let mut valid_sources: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for &pi in pis {
-        valid_sources.insert((pi, 0));
-    }
-    for (&id, node) in node_by_id.iter() {
-        for (idx, fo) in node.fanout.iter().enumerate() {
-            if fo.op != WIRE_OP {
-                valid_sources.insert((id, idx as u32));
-            }
-        }
-    }
-
-    let per_node_edges: Vec<Vec<((u32, u32), u32)>> = node_by_id
-        .values()
-        .par_bridge()
-        .map(|node| {
-            let child_id = node.id;
-            let mut edges = Vec::with_capacity(node.fanin.len());
-            for r in &node.fanin {
-                let src_ref = (r[0], r[1]);
-                if valid_sources.contains(&src_ref) {
-                    edges.push((src_ref, child_id));
-                }
-            }
-            edges
-        })
-        .collect();
-
-    let mut index: ChildrenIndex = BTreeMap::new();
-    for src in &valid_sources {
-        index.insert(*src, BTreeSet::new());
-    }
-    for edges in per_node_edges {
-        for (src_ref, child_id) in edges {
-            if let Some(set) = index.get_mut(&src_ref) {
-                set.insert(child_id);
-            }
-        }
-    }
-    index
-}
-
-fn sorted_source_refs(children_index: &ChildrenIndex, node_by_id: &NodeMap) -> Vec<(u32, u32)> {
-    let mut refs: Vec<(u32, u32)> = children_index.keys().copied().collect();
-    refs.sort_by(|a, b| {
-        let la = source_level(a, node_by_id);
-        let lb = source_level(b, node_by_id);
-        (lb, b.0, b.1).cmp(&(la, a.0, a.1))
-    });
-    refs
-}
-
-fn ranked_children(
-    source_ref: &(u32, u32),
-    children_index: &ChildrenIndex,
-    node_by_id: &NodeMap,
-) -> Vec<(u32, Vec<u32>)> {
-    let empty: BTreeSet<u32> = BTreeSet::new();
-    let children = children_index.get(source_ref).unwrap_or(&empty);
-    let mut grouped: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for &child_id in children {
-        let level = node_by_id[&child_id].level;
-        grouped.entry(level).or_default().push(child_id);
-    }
-    grouped
-        .into_iter()
-        .map(|(level, mut ids)| {
-            ids.sort();
-            (level, ids)
-        })
-        .collect()
-}
-
-fn choose(grouped: &[u32], used_children: &BTreeSet<u32>, policy: Policy) -> Vec<u32> {
-    let valid: Vec<u32> = grouped
+/// Index of the output of `node` that forwards fanin `input` unchanged, added
+/// if there is none yet.
+fn wire_output(node: &mut Node, input: usize) -> u32 {
+    let existing = node
+        .fanout
         .iter()
-        .copied()
-        .filter(|id| !used_children.contains(id))
-        .collect();
-    match policy {
-        Policy::DepthOriented => valid.into_iter().take(1).collect(),
-        Policy::EnergyOriented => valid,
-    }
-}
-
-fn collect_ordered_choices(
-    source_ref: &(u32, u32),
-    children_index: &ChildrenIndex,
-    node_by_id: &NodeMap,
-    used_children: &BTreeSet<u32>,
-    policy: Policy,
-) -> Vec<u32> {
-    let mut flat: Vec<u32> = Vec::new();
-    for (_level, grouped) in ranked_children(source_ref, children_index, node_by_id) {
-        flat.extend(choose(&grouped, used_children, policy));
-    }
-    let unique: BTreeSet<u32> = flat.into_iter().collect();
-    let mut ordered: Vec<u32> = unique.into_iter().collect();
-    ordered.sort_by_key(|id| (node_by_id[id].level, *id));
-    ordered
-}
-
-fn add_wire_fanout(node: &mut Node, local_fanin_idx: usize) -> usize {
-    for (i, entry) in node.fanout.iter().enumerate() {
-        if entry.op == WIRE_OP
-            && entry.input.len() == 1
-            && entry.input[0] == local_fanin_idx
-            && entry.invert.len() == 1
-            && entry.invert[0] == 0
-        {
-            return i;
-        }
-    }
-    let new_idx = node.fanout.len();
-    node.fanout.push(FanoutEntry {
-        input: vec![local_fanin_idx],
-        invert: vec![0],
-        op: WIRE_OP.to_string(),
-    });
-    new_idx
-}
-
-fn normalize_node_fanin(node: &mut Node) {
-    if node.fanin.is_empty() {
-        return;
-    }
-
-    let mut deduped: Vec<[u32; 2]> = Vec::with_capacity(node.fanin.len());
-    let mut ref_to_index: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    let mut remap: Vec<usize> = Vec::with_capacity(node.fanin.len());
-
-    for r in &node.fanin {
-        let key = (r[0], r[1]);
-        let idx = match ref_to_index.get(&key) {
-            Some(&i) => i,
-            None => {
-                let i = deduped.len();
-                ref_to_index.insert(key, i);
-                deduped.push([r[0], r[1]]);
-                i
-            }
-        };
-        remap.push(idx);
-    }
-
-    if deduped.len() == node.fanin.len() {
-        return;
-    }
-
-    node.fanin = deduped;
-    for fo in node.fanout.iter_mut() {
-        fo.input = fo.input.iter().map(|&i| remap[i]).collect();
-    }
-}
-
-fn make_chain(
-    source_ref: &(u32, u32),
-    choices: &[u32],
-    node_by_id: &mut NodeMap,
-) -> (bool, BTreeSet<u32>) {
-    let mut rewired: BTreeSet<u32> = BTreeSet::new();
-    if choices.is_empty() {
-        return (false, rewired);
-    }
-
-    let mut changed = false;
-    let mut previous_id: Option<u32> = None;
-    let mut carry_fanin_idx: Option<usize> = None;
-
-    for (index, &child_id) in choices.iter().enumerate() {
-        if index == 0 {
-            let child = node_by_id.get(&child_id).expect("child must exist");
-            for (k, r) in child.fanin.iter().enumerate() {
-                if r[0] == source_ref.0 && r[1] == source_ref.1 {
-                    carry_fanin_idx = Some(k);
-                    break;
-                }
-            }
-        } else {
-            let (prev_id, carry_idx) = match (previous_id, carry_fanin_idx) {
-                (Some(p), Some(c)) => (p, c),
-                _ => {
-                    previous_id = Some(child_id);
-                    continue;
-                }
-            };
-
-            let wire_idx = {
-                let prev = node_by_id.get_mut(&prev_id).expect("previous must exist");
-                add_wire_fanout(prev, carry_idx)
-            };
-            let wire_idx_u32 = wire_idx as u32;
-
-            let child = node_by_id.get_mut(&child_id).expect("child must exist");
-            let mut rewired_any = false;
-            for r in child.fanin.iter_mut() {
-                if r[0] == source_ref.0 && r[1] == source_ref.1 {
-                    r[0] = prev_id;
-                    r[1] = wire_idx_u32;
-                    changed = true;
-                    rewired_any = true;
-                }
-            }
-            if rewired_any {
-                rewired.insert(child_id);
-            }
-
-            normalize_node_fanin(child);
-
-            carry_fanin_idx = None;
-            for (k, r) in child.fanin.iter().enumerate() {
-                if r[0] == prev_id && r[1] == wire_idx_u32 {
-                    carry_fanin_idx = Some(k);
-                    break;
-                }
-            }
-        }
-        previous_id = Some(child_id);
-    }
-
-    (changed, rewired)
-}
-
-fn node_predecessor_ids(node: &Node, pi_set: &BTreeSet<u32>, node_by_id: &NodeMap) -> BTreeSet<u32> {
-    let mut preds: BTreeSet<u32> = BTreeSet::new();
-    for r in &node.fanin {
-        let src_id = r[0];
-        let out_idx = r[1];
-        if pi_set.contains(&src_id) {
-            if out_idx != 0 {
-                panic!(
-                    "Node {} references primary input {} with invalid output index {}",
-                    node.id, src_id, out_idx
-                );
-            }
-            continue;
-        }
-        let src = node_by_id.get(&src_id).unwrap_or_else(|| {
-            panic!("Node {} references unknown fanin id: {}", node.id, src_id)
+        .position(|fo| fo.op == WIRE_OP && fo.input == [input] && fo.invert == [0]);
+    let index = existing.unwrap_or_else(|| {
+        node.fanout.push(FanoutEntry {
+            input: vec![input],
+            invert: vec![0],
+            op: WIRE_OP.to_string(),
         });
-        if out_idx as usize >= src.fanout.len() {
-            panic!(
-                "Node {} references node {} output index {}, but that node has only {} outputs",
-                node.id, src_id, out_idx, src.fanout.len()
-            );
-        }
-        preds.insert(src_id);
-    }
-    preds
+        node.fanout.len() - 1
+    });
+    index as u32
 }
 
-fn build_dependency_index(pis: &[u32], node_by_id: &NodeMap) -> (NodeChildren, NodePreds) {
-    let pi_set: BTreeSet<u32> = pis.iter().copied().collect();
-
-    let per_node_preds: Vec<(u32, BTreeSet<u32>)> = node_by_id
-        .values()
-        .par_bridge()
-        .map(|node| (node.id, node_predecessor_ids(node, &pi_set, node_by_id)))
-        .collect();
-
-    let mut children_by_id: NodeChildren = BTreeMap::new();
-    for &id in node_by_id.keys() {
-        children_by_id.insert(id, BTreeSet::new());
-    }
-    let mut preds_by_id: NodePreds = BTreeMap::new();
-
-    for (node_id, preds) in per_node_preds {
-        for &src in &preds {
-            if let Some(set) = children_by_id.get_mut(&src) {
-                set.insert(node_id);
-            }
-        }
-        preds_by_id.insert(node_id, preds);
-    }
-
-    (children_by_id, preds_by_id)
-}
-
-fn topological_node_ids(children_by_id: &NodeChildren, indegree: &mut BTreeMap<u32, usize>) -> Vec<u32> {
-    let total = indegree.len();
-    let mut ready: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
-    for (&id, &count) in indegree.iter() {
-        if count == 0 {
-            ready.push(Reverse(id));
-        }
-    }
-
-    let mut ordered = Vec::with_capacity(total);
-    while let Some(Reverse(node_id)) = ready.pop() {
-        ordered.push(node_id);
-        if let Some(children) = children_by_id.get(&node_id) {
-            for &child_id in children {
-                let count = indegree.get_mut(&child_id).expect("missing indegree");
-                *count -= 1;
-                if *count == 0 {
-                    ready.push(Reverse(child_id));
-                }
-            }
-        }
-    }
-
-    if ordered.len() != total {
-        panic!("Transformation created a cycle in the circuit overview");
-    }
-    ordered
-}
-
-fn computed_node_level(node: &Node, pi_set: &BTreeSet<u32>, node_by_id: &NodeMap) -> u32 {
-    if node.fanin.is_empty() {
-        return 0;
-    }
-    let mut max_pred = 0;
-    for r in &node.fanin {
-        if pi_set.contains(&r[0]) {
-            continue;
-        }
-        let level = node_by_id[&r[0]].level;
-        if level > max_pred {
-            max_pred = level;
-        }
-    }
-    max_pred + 1
-}
-
-fn rebuild_level_state(pis: &[u32], node_by_id: &mut NodeMap) -> (u32, NodeChildren, NodePreds) {
-    let (children_by_id, preds_by_id) = build_dependency_index(pis, node_by_id);
-    let mut indegree: BTreeMap<u32, usize> = preds_by_id
+/// Collapse fanin positions that carry the same signal into the first of them.
+fn merge_repeated_fanins(node: &mut Node) {
+    let mut merged: Vec<[u32; 2]> = Vec::with_capacity(node.fanin.len());
+    let new_index: Vec<usize> = node
+        .fanin
         .iter()
-        .map(|(&id, set)| (id, set.len()))
-        .collect();
-    let ordered = topological_node_ids(&children_by_id, &mut indegree);
-
-    let pi_set: BTreeSet<u32> = pis.iter().copied().collect();
-    let mut max_depth = 0;
-    for node_id in ordered {
-        let level = {
-            let node = node_by_id.get(&node_id).expect("node must exist");
-            computed_node_level(node, &pi_set, node_by_id)
-        };
-        let node = node_by_id.get_mut(&node_id).expect("node must exist");
-        node.level = level;
-        if level > max_depth {
-            max_depth = level;
-        }
-    }
-
-    (max_depth, children_by_id, preds_by_id)
-}
-
-fn refresh_dependency_index_for_nodes(
-    node_ids: &BTreeSet<u32>,
-    pis: &[u32],
-    node_by_id: &NodeMap,
-    children_by_id: &mut NodeChildren,
-    preds_by_id: &mut NodePreds,
-) {
-    let pi_set: BTreeSet<u32> = pis.iter().copied().collect();
-    for &node_id in node_ids {
-        let node = node_by_id.get(&node_id).expect("node must exist");
-        let new_preds = node_predecessor_ids(node, &pi_set, node_by_id);
-        let old_preds = preds_by_id.get(&node_id).cloned().unwrap_or_default();
-
-        for removed_id in old_preds.difference(&new_preds) {
-            if let Some(set) = children_by_id.get_mut(removed_id) {
-                set.remove(&node_id);
-            }
-        }
-        for added_id in new_preds.difference(&old_preds) {
-            children_by_id.entry(*added_id).or_default().insert(node_id);
-        }
-
-        preds_by_id.insert(node_id, new_preds);
-    }
-}
-
-fn propagate_levels(
-    start_ids: &BTreeSet<u32>,
-    pis: &[u32],
-    node_by_id: &mut NodeMap,
-    children_by_id: &NodeChildren,
-    current_depth: u32,
-) -> u32 {
-    let pi_set: BTreeSet<u32> = pis.iter().copied().collect();
-
-    let mut seeds: Vec<u32> = start_ids.iter().copied().collect();
-    seeds.sort_by_key(|&id| (node_by_id[&id].level, id));
-
-    let mut queue: VecDeque<u32> = VecDeque::from(seeds.clone());
-    let mut queued: BTreeSet<u32> = seeds.into_iter().collect();
-    let mut max_depth = current_depth;
-
-    while let Some(node_id) = queue.pop_front() {
-        queued.remove(&node_id);
-
-        let old_level = node_by_id[&node_id].level;
-        let new_level = {
-            let node = node_by_id.get(&node_id).expect("node must exist");
-            computed_node_level(node, &pi_set, node_by_id)
-        };
-        if new_level == old_level {
-            continue;
-        }
-
-        node_by_id.get_mut(&node_id).expect("node must exist").level = new_level;
-        if new_level > max_depth {
-            max_depth = new_level;
-        }
-
-        if let Some(children) = children_by_id.get(&node_id) {
-            for &child_id in children {
-                if !queued.contains(&child_id) {
-                    queue.push_back(child_id);
-                    queued.insert(child_id);
-                }
-            }
-        }
-    }
-
-    max_depth
-}
-
-fn recompute_levels_and_support(pis: &[u32], node_by_id: &mut NodeMap) {
-    let (children_by_id, preds_by_id) = build_dependency_index(pis, node_by_id);
-    let mut indegree: BTreeMap<u32, usize> = preds_by_id
-        .iter()
-        .map(|(&id, set)| (id, set.len()))
-        .collect();
-    let ordered = topological_node_ids(&children_by_id, &mut indegree);
-
-    let pi_set: BTreeSet<u32> = pis.iter().copied().collect();
-
-    // Agrupa nos por onda (level) usando os niveis ja computados em ordem topologica,
-    // para processar cada onda em paralelo sem conflitos de dependencia.
-    let mut wave_of: BTreeMap<u32, u32> = BTreeMap::new();
-    for &node_id in &ordered {
-        let node = &node_by_id[&node_id];
-        let mut w: u32 = 0;
-        if !node.fanin.is_empty() {
-            let mut max_pred: Option<u32> = None;
-            for r in &node.fanin {
-                if !pi_set.contains(&r[0]) {
-                    if let Some(&pw) = wave_of.get(&r[0]) {
-                        max_pred = Some(max_pred.map_or(pw, |m| m.max(pw)));
-                    }
-                }
-            }
-            w = max_pred.map_or(1, |m| m + 1);
-        }
-        wave_of.insert(node_id, w);
-    }
-
-    let mut waves: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (&id, &w) in &wave_of {
-        waves.entry(w).or_default().push(id);
-    }
-
-    let mut level_by_id: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut support_by_id: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-
-    for (_wave, bucket) in waves.iter() {
-        let results: Vec<(u32, u32, Vec<u32>)> = bucket
-            .par_iter()
-            .map(|&node_id| {
-                let node = &node_by_id[&node_id];
-                let mut max_pred_level: u32 = 0;
-                let mut support_set: BTreeSet<u32> = BTreeSet::new();
-                for r in &node.fanin {
-                    let src = r[0];
-                    if pi_set.contains(&src) {
-                        support_set.insert(src);
-                    } else {
-                        let lvl = *level_by_id.get(&src).expect("predecessor level missing");
-                        if lvl > max_pred_level {
-                            max_pred_level = lvl;
-                        }
-                        if let Some(s) = support_by_id.get(&src) {
-                            for v in s {
-                                support_set.insert(*v);
-                            }
-                        }
-                    }
-                }
-                let level = if node.fanin.is_empty() { 0 } else { max_pred_level + 1 };
-                let support_sorted: Vec<u32> = support_set.into_iter().collect();
-                (node_id, level, support_sorted)
+        .map(|r| {
+            merged.iter().position(|kept| kept == r).unwrap_or_else(|| {
+                merged.push(*r);
+                merged.len() - 1
             })
-            .collect();
-
-        for (id, lvl, sup) in results {
-            let node = node_by_id.get_mut(&id).expect("node must exist");
-            node.level = lvl;
-            node.suport = sup.clone();
-            level_by_id.insert(id, lvl);
-            support_by_id.insert(id, sup);
-        }
+        })
+        .collect();
+    if merged.len() == node.fanin.len() {
+        return;
+    }
+    node.fanin = merged;
+    for idx in node.fanout.iter_mut().flat_map(|fo| &mut fo.input) {
+        *idx = new_index[*idx];
     }
 }
 
-fn snapshot_nodes(node_ids: &[u32], node_by_id: &NodeMap) -> Vec<(u32, Node)> {
-    node_ids
-        .iter()
-        .map(|&id| (id, node_by_id[&id].clone()))
-        .collect()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn restore_nodes(snapshot: Vec<(u32, Node)>, node_by_id: &mut NodeMap) {
-    for (id, node) in snapshot {
-        node_by_id.insert(id, node);
+    fn gate(id: u32, fanin: &[u32], level: u32) -> Node {
+        Node {
+            id,
+            fanin: fanin.iter().map(|&src| [src, 0]).collect(),
+            fanout: vec![FanoutEntry {
+                input: (0..fanin.len()).collect(),
+                invert: vec![0; fanin.len()],
+                op: String::from("&"),
+            }],
+            level,
+            suport: Vec::new(),
+        }
+    }
+
+    fn overview(pis: &[u32], pos: &[u32], nodes: Vec<Node>) -> Overview {
+        Overview {
+            file_name: String::from("t"),
+            pis: pis.to_vec(),
+            pos: pos.to_vec(),
+            nodes,
+        }
+    }
+
+    /// PI 0 feeds gates 10, 11 and 12, all on level 1.
+    fn broadcast() -> Overview {
+        let nodes = vec![gate(10, &[0, 1], 1), gate(11, &[0, 2], 1), gate(12, &[0, 3], 1)];
+        overview(&[0, 1, 2, 3], &[10, 11, 12], nodes)
+    }
+
+    #[test]
+    fn energy_oriented_forwards_the_signal_through_every_consumer() {
+        let mut circuit = broadcast();
+        apply(&mut circuit, Policy::EnergyOriented).unwrap();
+
+        let fanins: Vec<_> = circuit.nodes.iter().map(|n| n.fanin.clone()).collect();
+        assert_eq!(
+            fanins,
+            [vec![[0, 0], [1, 0]], vec![[10, 1], [2, 0]], vec![[11, 1], [3, 0]]]
+        );
+        let levels: Vec<u32> = circuit.nodes.iter().map(|n| n.level).collect();
+        assert_eq!(levels, [1, 2, 3]);
+        assert_eq!(circuit.nodes[2].suport, [0, 1, 2, 3]);
+        // The last consumer has nobody to forward the signal to.
+        assert_eq!(circuit.nodes[2].fanout.len(), 1);
+    }
+
+    #[test]
+    fn depth_oriented_never_exceeds_the_original_depth() {
+        // One consumer per level: siblings on the same level stay broadcast.
+        let mut circuit = broadcast();
+        apply(&mut circuit, Policy::DepthOriented).unwrap();
+        assert!(circuit.nodes.iter().all(|n| n.level == 1 && n.fanout.len() == 1));
+
+        // PI 0 is read on levels 1 and 2, so it can be forwarded for free.
+        let nodes = vec![gate(10, &[0, 1], 1), gate(11, &[10, 0], 2)];
+        let mut circuit = overview(&[0, 1], &[11], nodes);
+        apply(&mut circuit, Policy::DepthOriented).unwrap();
+        assert_eq!(circuit.nodes[1].fanin, [[10, 0], [10, 1]]);
+        assert_eq!(circuit.nodes[1].level, 2);
+    }
+
+    #[test]
+    fn rejected_chains_leave_no_trace() {
+        let nodes = vec![
+            gate(10, &[0, 1], 1),
+            gate(11, &[10, 2], 2),
+            gate(12, &[1, 2], 1),
+            gate(13, &[12, 11], 3),
+        ];
+        let mut circuit = overview(&[0, 1, 2], &[13], nodes);
+        // The declared depth is the budget. The circuit already exceeds this
+        // one, so every chain is refused.
+        for node in &mut circuit.nodes {
+            node.level = 0;
+        }
+        let before = circuit.clone();
+        apply(&mut circuit, Policy::DepthOriented).unwrap();
+        for (new, old) in circuit.nodes.iter().zip(&before.nodes) {
+            assert_eq!(new.fanin, old.fanin);
+            assert_eq!(new.fanout.len(), old.fanout.len());
+        }
+        let levels: Vec<u32> = circuit.nodes.iter().map(|n| n.level).collect();
+        assert_eq!(levels, [1, 2, 1, 3]);
+    }
+
+    #[test]
+    fn malformed_gates_are_errors() {
+        let broken = |change: fn(&mut Node)| {
+            let mut node = gate(10, &[0, 1], 1);
+            change(&mut node);
+            overview(&[0, 1], &[10], vec![node])
+        };
+        let cases = [
+            (broken(|n| n.fanout.clear()), "non-empty list"),
+            (broken(|n| n.fanout[0].invert.truncate(1)), "same length"),
+            (broken(|n| n.fanout[0].op = String::from("NAND")), "Unsupported node operator"),
+            (broken(|n| n.fanout[0].invert[0] = 2), "invalid invert flag: 2"),
+            (broken(|n| n.fanout[0].input[1] = 2), "invalid fanin index"),
+            (broken(|n| n.fanin[1] = [0, 1]), "invalid output index 1"),
+            (
+                overview(&[0], &[], vec![gate(5, &[0], 1), Node {
+                    fanin: vec![[5, 3]],
+                    ..gate(6, &[0], 2)
+                }]),
+                "has only 1 outputs",
+            ),
+        ];
+        for (mut circuit, expected) in cases {
+            let error = apply(&mut circuit, Policy::EnergyOriented).unwrap_err();
+            assert!(error.contains(expected), "got {:?}", error);
+        }
+    }
+
+    #[test]
+    fn malformed_overviews_are_errors() {
+        let cases = [
+            (overview(&[0], &[10], vec![gate(10, &[7], 1)]), "unknown fanin id: 7"),
+            (overview(&[0], &[9], vec![gate(10, &[0], 1)]), "no source signal: 9"),
+            (overview(&[0], &[], vec![gate(0, &[0], 1)]), "share IDs: 0"),
+            (
+                overview(&[0], &[], vec![gate(5, &[0], 1), gate(5, &[0], 1)]),
+                "Duplicated node id in overview: 5",
+            ),
+            (
+                overview(&[], &[], vec![gate(5, &[6], 1), gate(6, &[5], 1)]),
+                "contains a cycle",
+            ),
+        ];
+        for (mut circuit, expected) in cases {
+            let error = apply(&mut circuit, Policy::EnergyOriented).unwrap_err();
+            assert!(error.contains(expected), "got {:?}", error);
+        }
     }
 }

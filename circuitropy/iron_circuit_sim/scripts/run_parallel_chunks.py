@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
 Uso:
-    scripts/run_parallel_chunks.py <circuit.json> <num_chunks>
+    scripts/run_parallel_chunks.py <circuit.json> <num_chunks> [--mode auto|gpu|chunk]
 
 Comportamento:
     1. Garante que exista um build release de circuit_sim, a menos que SIM_BIN esteja definido.
     2. Divide a tabela-verdade completa em chunks contíguos balanceados.
-    3. Executa um processo do simulador por chunk em paralelo.
+    3. Executa um processo do simulador por chunk em paralelo. No modo auto (padrão)
+       cada processo usa a GPU quando compensa; os parciais são idênticos em
+       qualquer modo.
     4. Mescla todos os parciais em um relatório final.
     5. Imprime pis, pos, gates, levels, entropy e tempo total de simulação.
 """
@@ -16,7 +18,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,13 @@ def parse_args() -> argparse.Namespace:
             "(default: number of CPUs). Each process gets "
             "RAYON_NUM_THREADS = cores // max_workers."
         ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "gpu", "chunk"),
+        default="auto",
+        help="What sweeps each chunk: the GPU when it pays off (auto), always the "
+        "GPU, or always the CPU (chunk). Default: auto.",
     )
     parser.add_argument(
         "--keep-temp",
@@ -75,7 +83,8 @@ def build_or_find_binary(repo_root: Path) -> Path:
         check=True,
         cwd=repo_root,
     )
-    sim_bin = repo_root / "target" / "release" / "circuit_sim"
+    exe = ".exe" if sys.platform == "win32" else ""
+    sim_bin = repo_root / "target" / "release" / f"circuit_sim{exe}"
     if not sim_bin.is_file() or not os.access(sim_bin, os.X_OK):
         raise SystemExit(f"Simulator binary not found or not executable: {sim_bin}")
     return sim_bin
@@ -108,20 +117,12 @@ def build_chunk_plan(n_pis: int, num_chunks: int) -> list[tuple[int, int, int]]:
     return plan
 
 
-def parse_entropy(merge_stdout: str) -> str:
-    match = re.search(r"total_circuit_entropy\s*=\s*([0-9.+-eE]+)", merge_stdout)
-    if not match:
-        raise SystemExit("Failed to parse merged entropy")
-    return match.group(1)
-
-
 def resolve_worker_counts(num_chunks: int, requested_workers: int | None) -> tuple[int, int]:
     """Pick how many chunk processes run concurrently and how many rayon threads
     each gets, so total threads stay near the core count instead of
     oversubscribing (N processes x all cores)."""
     cores = os.cpu_count() or 1
-    default_workers = cores
-    max_workers = requested_workers if requested_workers is not None else default_workers
+    max_workers = requested_workers if requested_workers is not None else cores
     if max_workers < 1:
         raise SystemExit("--max-workers must be a positive integer")
     # Never spawn more workers than there is work for.
@@ -136,6 +137,7 @@ def run_parallel_chunks(
     json_path: Path,
     num_chunks: int,
     max_workers_arg: int | None,
+    mode: str,
     keep_temp: bool,
 ) -> int:
     metadata = load_metadata(json_path)
@@ -145,7 +147,7 @@ def run_parallel_chunks(
     json_stem = json_path.stem
     merged_output = repo_root / f"{json_stem}.chunks-{num_chunks}.merged.txt"
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="circuit_sim_chunks.", dir=os.environ.get("TMPDIR", "/tmp")))
+    temp_dir = Path(tempfile.mkdtemp(prefix="circuit_sim_chunks."))
     success = False
     simulation_started = time.perf_counter()
 
@@ -168,19 +170,19 @@ def run_parallel_chunks(
                     str(sim_bin),
                     str(json_path),
                     "--mode",
-                    "chunk",
+                    mode,
                     "--start",
                     str(chunk_start),
                     "--count",
                     str(chunk_count),
                     "--binary",
                     str(part_file),
-                    "-o",
-                    os.devnull,
+                    "--no-report",
                 ],
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
                 cwd=repo_root,
                 env=child_env,
             )
@@ -204,17 +206,18 @@ def run_parallel_chunks(
             return 1
 
         merge_result = subprocess.run(
-            [str(sim_bin), "merge", *map(str, part_files), "-o", str(merged_output)],
+            [str(sim_bin), "merge", *map(str, part_files), "-o", str(merged_output), "--json"],
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             cwd=repo_root,
         )
         if merge_result.stderr:
             sys.stderr.write(merge_result.stderr)
 
         total_time_s = time.perf_counter() - simulation_started
-        entropy = parse_entropy(merge_result.stdout)
+        entropy = json.loads(merge_result.stdout)["total_entropy"]
 
         print(
             "{pis},{pos},{gates},{levels},{max_level}"
@@ -234,7 +237,7 @@ def run_parallel_chunks(
     finally:
         if success and not keep_temp:
             shutil.rmtree(temp_dir, ignore_errors=True)
-        elif not success or keep_temp:
+        else:
             print(f"dir_temporario={temp_dir}", file=sys.stderr)
 
 
@@ -252,6 +255,7 @@ def main() -> int:
         json_path,
         args.num_chunks,
         args.max_workers,
+        args.mode,
         args.keep_temp,
     )
 

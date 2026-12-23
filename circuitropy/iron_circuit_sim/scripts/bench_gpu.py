@@ -13,7 +13,7 @@ Comportamento:
 O tempo reportado é o de compute (o que o simulador imprime), não o do processo
 inteiro: parsing do JSON e escrita do relatório são iguais nos dois caminhos.
 Para GPU, `kernel` é só o tempo dos dispatches e `compute` inclui abrir o
-device e compilar o shader — um custo fixo de ~100 ms que só importa em
+device e compilar o shader — um custo fixo de ~25 ms que só importa em
 varreduras curtas.
 """
 
@@ -68,7 +68,8 @@ def build_or_find_binary(repo_root: Path) -> Path:
         check=True,
         cwd=repo_root,
     )
-    sim_bin = repo_root / "target" / "release" / "circuit_sim"
+    exe = ".exe" if sys.platform == "win32" else ""
+    sim_bin = repo_root / "target" / "release" / f"circuit_sim{exe}"
     if not sim_bin.is_file() or not os.access(sim_bin, os.X_OK):
         raise SystemExit(f"Simulator binary not found or not executable: {sim_bin}")
     return sim_bin
@@ -86,7 +87,6 @@ def load_metadata(json_path: Path) -> dict[str, int]:
 
 COMPUTE_RE = re.compile(r"(?:Compute|Chunk compute|GPU compute) done in ([0-9.]+)ms")
 KERNEL_RE = re.compile(r"GPU kernel time ([0-9.]+)ms")
-ENTROPY_RE = re.compile(r"total_circuit_entropy\s*=\s*([0-9.+-eE]+)")
 
 
 class Run(TypedDict):
@@ -96,13 +96,13 @@ class Run(TypedDict):
     compute_ms: float
     kernel_ms: float | None
     wall_ms: float
-    entropy: str
+    entropy: float
 
 
 def run_once(
     sim_bin: Path, json_path: Path, mode: str, start: int, count: int | None, out: Path
 ) -> Run:
-    cmd = [str(sim_bin), str(json_path), "--mode", mode, "-o", str(out)]
+    cmd = [str(sim_bin), str(json_path), "--mode", mode, "-o", str(out), "--json"]
     # Full mode enumerates each node's local support, so it takes no range.
     if mode != "full":
         cmd += ["--start", str(start)]
@@ -110,19 +110,18 @@ def run_once(
             cmd += ["--count", str(count)]
 
     wall = time.perf_counter()
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     wall = (time.perf_counter() - wall) * 1000.0
     if proc.returncode != 0:
         raise SystemExit(f"mode {mode} failed:\n{proc.stderr}")
 
     compute = COMPUTE_RE.search(proc.stderr)
     kernel = KERNEL_RE.search(proc.stderr)
-    entropy = ENTROPY_RE.search(proc.stdout)
     return {
         "compute_ms": float(compute.group(1)) if compute else wall,
         "kernel_ms": float(kernel.group(1)) if kernel else None,
         "wall_ms": wall,
-        "entropy": entropy.group(1) if entropy else "?",
+        "entropy": json.loads(proc.stdout)["total_entropy"],
     }
 
 

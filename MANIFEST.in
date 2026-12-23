@@ -1,0 +1,17 @@
+# The sdist is the source release: whoever unpacks it must be able to build both
+# Rust crates and run the tests.
+include CHANGELOG.md CITATION.cff CONTRIBUTING.md
+include circuitropy/iron_circuit_sim/README.md
+include circuitropy/iron_circuit_sim/Cargo.toml circuitropy/iron_circuit_sim/Cargo.lock
+include circuitropy/eo_do_rs/Cargo.toml circuitropy/eo_do_rs/Cargo.lock
+graft circuitropy/iron_circuit_sim/src
+recursive-include circuitropy/iron_circuit_sim/scripts *.py
+graft circuitropy/eo_do_rs/src
+recursive-include scripts *.py *.sh
+recursive-include tests *.py
+graft tests/fixtures
+
+# Build outputs, including binaries staged for a wheel.
+prune circuitropy/bin
+prune circuitropy/iron_circuit_sim/target
+prune circuitropy/eo_do_rs/target

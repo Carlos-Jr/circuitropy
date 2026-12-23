@@ -27,7 +27,8 @@ the same rank and may increase circuit depth.
 ## Rust backend for EO/DO
 
 The transformation is delegated to the Rust binary `eo_do_rs`, bundled under
-`circuitropy/eo_do_rs/` and parallelized with [`rayon`](https://crates.io/crates/rayon).
+`circuitropy/eo_do_rs/`. It is a short sequential rewrite of the graph — a few
+tens of milliseconds for thousands of gates — so it runs on the CPU.
 `apply()` serializes the current circuit to JSON, invokes the binary, and reads
 the transformed overview back so that `file_name`, `pi`, `po`, and `node` on
 the `Circuitropy` instance are always updated in place.
@@ -53,7 +54,7 @@ environment variables:
 | `CIRCUITROPY_EODO_BACKEND` | `auto` (default), `rust`, `python` | Select dispatch policy. `rust` turns a missing binary into an error; `python` forces the reference implementation. |
 | `CIRCUITROPY_EODO_BIN` | absolute path | Override where `apply()` looks for the binary. |
 
-Both backends produce byte-identical overviews for the same input, so switching
+Both backends produce the same overview for the same input, so switching
 only affects performance.
 
 ## Apply a transformation

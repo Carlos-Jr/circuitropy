@@ -1,11 +1,8 @@
 //! Objetivo: fornecer tipos e primitivas compartilhadas entre os modos full e chunk.
 //! Entradas: bitsets de sinais, dependencias de gates e contagens brutas.
-//! Saidas: `NodeResult`, mascaras de palavras e suporte a refcount/dependencias.
+//! Saidas: `NodeResult`, mascaras de palavras e os kernels de avaliacao e contagem.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-use crate::circuit::{Circuit, FaninJoint, FanoutEntry, Op};
+use crate::circuit::{FaninJoint, FanoutEntry, Gate, Op};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeResult {
@@ -21,6 +18,22 @@ pub struct NodeResult {
     /// Joint output distribution: length = 2^n_outputs.
     /// Indexed by big-endian pattern: output_0 is MSB.
     pub output_joint: Vec<u64>,
+}
+
+impl NodeResult {
+    /// Complete a gate's result from its joint input counts over `total`
+    /// vectors; see [`pushforward_output_joint`].
+    pub(crate) fn from_input_joint(gate: &Gate, total: u64, input_joint: Vec<u64>) -> Self {
+        let output_joint = pushforward_output_joint(&gate.fanout, &gate.input_map, &input_joint);
+        Self {
+            gate_id: gate.id,
+            n_inputs: gate.input_map.len(),
+            n_outputs: gate.fanout.len(),
+            total,
+            input_joint,
+            output_joint,
+        }
+    }
 }
 
 #[inline]
@@ -106,52 +119,68 @@ fn inv_mask(inverted: bool) -> u64 {
 ///
 /// `input_sigs`: slice of (word_vector, is_inverted) per input to this output.
 /// Returns the output word vector.
-///
-/// Inversions are folded into the operation with an XOR mask, so no operand is
-/// copied or pre-masked. Out-of-range bits in the last word are only masked
-/// once on the final result: AND/OR/XOR all preserve that masking regardless of
-/// what garbage the operands carry beyond the range.
 pub(crate) fn eval_output_words(
     input_sigs: &[(&[u64], bool)],
     op: Op,
     total_bits: u64,
 ) -> Vec<u64> {
-    assert!(!input_sigs.is_empty(), "fanout output must have at least 1 input");
-    let n_words = input_sigs[0].0.len();
-    let last_mask = last_word_mask_from_total(total_bits);
-
-    let mut out = match op {
-        Op::Wire => {
-            let (words, inverted) = input_sigs[0];
-            let inv = inv_mask(inverted);
-            words.iter().map(|&v| v ^ inv).collect()
-        }
-        Op::And => fold_words(input_sigs, |acc, v| acc & v),
-        Op::Or => fold_words(input_sigs, |acc, v| acc | v),
-        Op::Xor => fold_words(input_sigs, |acc, v| acc ^ v),
-        Op::Majority => compute_majority_words(input_sigs, n_words),
-    };
-    if let Some(lw) = out.last_mut() {
-        *lw &= last_mask;
-    }
-
+    let mut out = vec![0u64; input_sigs[0].0.len()];
+    eval_output_into(input_sigs, op, total_bits, &mut out);
     out
 }
 
+/// [`eval_output_words`] into an existing buffer, whose contents are replaced.
+///
+/// Inversions are folded into the operation with an XOR mask, so no operand is
+/// copied or pre-masked. Out-of-range bits in the last word are only masked
+/// once on the final result: every op works bit by bit, so garbage beyond the
+/// range never reaches a valid position.
+pub(crate) fn eval_output_into(
+    input_sigs: &[(&[u64], bool)],
+    op: Op,
+    total_bits: u64,
+    out: &mut [u64],
+) {
+    match op {
+        Op::Wire => {
+            let (words, inverted) = input_sigs[0];
+            let inv = inv_mask(inverted);
+            for (o, &v) in out.iter_mut().zip(words) {
+                *o = v ^ inv;
+            }
+        }
+        Op::And => fold_words(input_sigs, out, |acc, v| acc & v),
+        Op::Or => fold_words(input_sigs, out, |acc, v| acc | v),
+        Op::Xor => fold_words(input_sigs, out, |acc, v| acc ^ v),
+        Op::Majority => majority_words(input_sigs, out),
+    }
+    if let Some(last) = out.last_mut() {
+        *last &= last_word_mask_from_total(total_bits);
+    }
+}
+
 /// Fold a binary word op over all inputs, applying each input's inversion
-/// inline. The accumulator seeds from the (possibly inverted) first input.
+/// inline. The first two inputs are combined in a single pass.
 #[inline]
-fn fold_words(input_sigs: &[(&[u64], bool)], op: impl Fn(u64, u64) -> u64) -> Vec<u64> {
-    let (words0, inv0) = input_sigs[0];
-    let inv0 = inv_mask(inv0);
-    let mut acc: Vec<u64> = words0.iter().map(|&v| v ^ inv0).collect();
-    for &(words, inverted) in &input_sigs[1..] {
+fn fold_words(input_sigs: &[(&[u64], bool)], out: &mut [u64], op: impl Fn(u64, u64) -> u64) {
+    let (first, first_inverted) = input_sigs[0];
+    let first_inv = inv_mask(first_inverted);
+    let Some(&(second, second_inverted)) = input_sigs.get(1) else {
+        for (o, &a) in out.iter_mut().zip(first) {
+            *o = a ^ first_inv;
+        }
+        return;
+    };
+    let second_inv = inv_mask(second_inverted);
+    for ((o, &a), &b) in out.iter_mut().zip(first).zip(second) {
+        *o = op(a ^ first_inv, b ^ second_inv);
+    }
+    for &(words, inverted) in &input_sigs[2..] {
         let inv = inv_mask(inverted);
-        for (o, &i) in acc.iter_mut().zip(words.iter()) {
-            *o = op(*o, i ^ inv);
+        for (o, &v) in out.iter_mut().zip(words) {
+            *o = op(*o, v ^ inv);
         }
     }
-    acc
 }
 
 /// Compute majority output at word level using an adder-tree approach.
@@ -160,13 +189,21 @@ fn fold_words(input_sigs: &[(&[u64], bool)], op: impl Fn(u64, u64) -> u64) -> Ve
 /// `u64` registers (`sum_bits[k]` is bit `k` of the population count across the
 /// 64 bit positions), so there are no intermediate allocations. Inversions are
 /// applied inline via the same XOR mask as the other ops.
-fn compute_majority_words(inputs: &[(&[u64], bool)], n_words: usize) -> Vec<u64> {
+fn majority_words(inputs: &[(&[u64], bool)], out: &mut [u64]) {
     let n = inputs.len();
-    debug_assert!(n >= 1 && n % 2 == 1);
+    debug_assert!(n % 2 == 1);
+
+    if let [(a, inv_a), (b, inv_b), (c, inv_c)] = *inputs {
+        let (inv_a, inv_b, inv_c) = (inv_mask(inv_a), inv_mask(inv_b), inv_mask(inv_c));
+        for (((o, &a), &b), &c) in out.iter_mut().zip(a).zip(b).zip(c) {
+            let (a, b, c) = (a ^ inv_a, b ^ inv_b, c ^ inv_c);
+            *o = (a & b) | (c & (a | b));
+        }
+        return;
+    }
+
     let n_sum_bits = usize::BITS as usize - n.leading_zeros() as usize;
     let threshold = n / 2 + 1;
-
-    let mut out = vec![0u64; n_words];
     for (w, slot) in out.iter_mut().enumerate() {
         // Binary counter over the 64 bit positions of this word; only the low
         // n_sum_bits entries are ever touched.
@@ -197,42 +234,150 @@ fn compute_majority_words(inputs: &[(&[u64], bool)], n_words: usize) -> Vec<u64>
         }
         *slot = gt | eq;
     }
-    out
 }
+
+/// Widest joint counted by [`subset_counts`]. That method costs `2^n - 1`
+/// popcounts per word but vectorizes, so it beats the scalar mask tree of
+/// [`add_tree_joint_counts`] until the number of subsets catches up.
+const MAX_SUBSET_SIGNALS: usize = 4;
 
 /// Compute the joint distribution of a set of signal word-vectors.
 ///
 /// Returns a vector of 2^n counts, where n = signals.len().
-/// Pattern indexing is big-endian: signal\[0\] contributes to MSB.
-///
-/// For each word the 2^n pattern masks are built by a tree refinement: start
-/// from the word mask and split it by one signal at a time, so the whole word
-/// costs ~2^(n+1) ANDs instead of n·2^n. Two ping-pong buffers sized 2^n are
-/// reused across every word.
 pub(crate) fn compute_joint_counts(
     signals: &[&[u64]],
     n_words: usize,
     total_bits: u64,
 ) -> Vec<u64> {
-    let n = signals.len();
-    let n_patterns = 1usize << n;
-    let mut counts = vec![0u64; n_patterns];
+    let mut counts = vec![0u64; 1usize << signals.len()];
+    add_joint_counts(signals, n_words, total_bits, &mut counts);
+    counts
+}
 
-    if n == 0 {
-        counts[0] = total_bits;
-        return counts;
+/// Add the joint distribution of `signals` to the 2^n bins of `counts`.
+///
+/// Pattern indexing is big-endian: signal\[0\] contributes to MSB.
+pub(crate) fn add_joint_counts(
+    signals: &[&[u64]],
+    n_words: usize,
+    total_bits: u64,
+    counts: &mut [u64],
+) {
+    match *signals {
+        [] => counts[0] += total_bits,
+        [a] => add_subset_joint_counts([a], n_words, total_bits, counts),
+        [a, b] => add_subset_joint_counts([a, b], n_words, total_bits, counts),
+        [a, b, c] => add_subset_joint_counts([a, b, c], n_words, total_bits, counts),
+        [a, b, c, d] => add_subset_joint_counts([a, b, c, d], n_words, total_bits, counts),
+        _ => add_tree_joint_counts(signals, n_words, total_bits, counts),
     }
+}
 
+/// Joint counts of a narrow gate, by inclusion-exclusion over exact integers.
+///
+/// First count, for every subset of signals, the vectors where all of them are
+/// 1 (`at_least[p]` has the bits of `p` set and the others free). Subtracting
+/// the supersets, one signal at a time, leaves the vectors matching `p` exactly.
+fn add_subset_joint_counts<const N: usize>(
+    signals: [&[u64]; N],
+    n_words: usize,
+    total_bits: u64,
+    counts: &mut [u64],
+) {
+    let signals = signals.map(|s| &s[..n_words]);
+    let mut at_least = [0u64; 1 << MAX_SUBSET_SIGNALS];
+    if let Some(last) = n_words.checked_sub(1) {
+        subset_counts(signals.map(|s| &s[..last]), !0u64, &mut at_least);
+        subset_counts(
+            signals.map(|s| &s[last..]),
+            last_word_mask_from_total(total_bits),
+            &mut at_least,
+        );
+    }
+    at_least[0] = total_bits;
+
+    let exact = &mut at_least[..1 << N];
+    for bit in 0..N {
+        for p in 0..exact.len() {
+            if p & (1 << bit) == 0 {
+                exact[p] -= exact[p | (1 << bit)];
+            }
+        }
+    }
+    for (count, &n) in counts.iter_mut().zip(exact.iter()) {
+        *count += n;
+    }
+}
+
+/// Add to `at_least[p]` the popcount of the AND of the signals `p` selects, for
+/// every non-empty `p`, over words masked by `mask`.
+///
+/// Dispatches to an AVX2 build of the same loop when the CPU has it, so that
+/// portable binaries do not pay for their baseline instruction set here.
+#[inline]
+fn subset_counts<const N: usize>(signals: [&[u64]; N], mask: u64, at_least: &mut [u64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,popcnt")]
+        fn with_avx2<const N: usize>(signals: [&[u64]; N], mask: u64, at_least: &mut [u64]) {
+            subset_counts_kernel(signals, mask, at_least)
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
+            // SAFETY: both features were just detected on this CPU.
+            return unsafe { with_avx2(signals, mask, at_least) };
+        }
+    }
+    subset_counts_kernel(signals, mask, at_least)
+}
+
+#[inline(always)]
+fn subset_counts_kernel<const N: usize>(signals: [&[u64]; N], mask: u64, at_least: &mut [u64]) {
+    let n_words = signals[0].len();
+    for (p, slot) in at_least.iter_mut().enumerate().take(1 << N).skip(1) {
+        // Bit i of the pattern, counted from the MSB, is signal i.
+        let mut selected = [signals[0]; N];
+        let mut n_selected = 0;
+        for (i, &signal) in signals.iter().enumerate() {
+            if (p >> (N - 1 - i)) & 1 == 1 {
+                selected[n_selected] = signal;
+                n_selected += 1;
+            }
+        }
+        *slot += match selected[..n_selected] {
+            [a] => count_ones(n_words, |w| a[w] & mask),
+            [a, b] => count_ones(n_words, |w| a[w] & b[w] & mask),
+            [a, b, c] => count_ones(n_words, |w| a[w] & b[w] & c[w] & mask),
+            [a, b, c, d] => count_ones(n_words, |w| a[w] & b[w] & c[w] & d[w] & mask),
+            _ => unreachable!("subset wider than MAX_SUBSET_SIGNALS"),
+        };
+    }
+}
+
+#[inline(always)]
+fn count_ones(n_words: usize, word: impl Fn(usize) -> u64) -> u64 {
+    (0..n_words).map(|w| u64::from(word(w).count_ones())).sum()
+}
+
+/// Joint counts of a wide gate, by mask refinement.
+///
+/// For each word the 2^n pattern masks are built by a tree refinement: start
+/// from the word mask and split it by one signal at a time, so the whole word
+/// costs ~2^(n+1) ANDs instead of n·2^n. Two ping-pong buffers sized 2^n are
+/// reused across every word.
+fn add_tree_joint_counts(
+    signals: &[&[u64]],
+    n_words: usize,
+    total_bits: u64,
+    counts: &mut [u64],
+) {
+    let n_patterns = 1usize << signals.len();
     let last_mask = last_word_mask_from_total(total_bits);
 
     let mut cur = vec![0u64; n_patterns];
     let mut next = vec![0u64; n_patterns];
 
     for w in 0..n_words {
-        let is_last = w + 1 == n_words;
-        let word_mask = if is_last { last_mask } else { !0u64 };
-
-        cur[0] = word_mask;
+        cur[0] = if w + 1 == n_words { last_mask } else { !0u64 };
         let mut len = 1usize;
         // Splitting on signal[0] first keeps it as the MSB of the pattern index.
         for &sig in signals {
@@ -245,12 +390,10 @@ pub(crate) fn compute_joint_counts(
             len <<= 1;
             std::mem::swap(&mut cur, &mut next);
         }
-        for (p, &m) in cur.iter().enumerate() {
-            counts[p] += m.count_ones() as u64;
+        for (count, &m) in counts.iter_mut().zip(cur.iter()) {
+            *count += u64::from(m.count_ones());
         }
     }
-
-    counts
 }
 
 /// Derive the joint output distribution from the joint input distribution.
@@ -317,34 +460,7 @@ fn eval_fanout_pattern(
         Op::And => (0..n).all(bit),
         Op::Or => (0..n).any(bit),
         Op::Xor => (0..n).filter(|&i| bit(i)).count() % 2 == 1,
-        Op::Majority => (0..n).filter(|&i| bit(i)).count() >= n / 2 + 1,
-    }
-}
-
-pub(crate) fn compute_gate_refcounts(circuit: &Circuit) -> HashMap<u32, AtomicU32> {
-    let mut rc: HashMap<u32, u32> = circuit.gates.keys().map(|&gid| (gid, 1)).collect();
-
-    for gate in circuit.gates.values() {
-        for &(src_id, _) in &gate.fanin {
-            if let Some(value) = rc.get_mut(&src_id) {
-                *value += 1;
-            }
-        }
-    }
-
-    rc.into_iter()
-        .map(|(k, v)| (k, AtomicU32::new(v)))
-        .collect()
-}
-
-#[inline]
-pub(crate) fn release_refcount(refcounts: &HashMap<u32, AtomicU32>, sig_id: u32) -> bool {
-    if let Some(rc) = refcounts.get(&sig_id) {
-        let prev = rc.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(prev > 0, "refcount underflow on signal {}", sig_id);
-        prev == 1
-    } else {
-        false
+        Op::Majority => (0..n).filter(|&i| bit(i)).count() > n / 2,
     }
 }
 
@@ -382,17 +498,17 @@ mod tests {
         let last_mask = last_word_mask_from_total(total_bits);
         for w in 0..n_words {
             let mask = if w + 1 == n_words { last_mask } else { !0u64 };
-            for p in 0..n_patterns {
+            for (p, count) in counts.iter_mut().enumerate() {
                 let mut pm = mask;
-                for i in 0..n {
+                for (i, signal) in signals.iter().enumerate() {
                     let bit = (p >> (n - 1 - i)) & 1;
                     if bit == 1 {
-                        pm &= signals[i][w];
+                        pm &= signal[w];
                     } else {
-                        pm &= !signals[i][w];
+                        pm &= !signal[w];
                     }
                 }
-                counts[p] += pm.count_ones() as u64;
+                *count += u64::from(pm.count_ones());
             }
         }
         counts
@@ -544,7 +660,7 @@ mod tests {
                             // Indices sampled with replacement: duplicates on purpose.
                             let input_indices: Vec<usize> =
                                 (0..k).map(|_| rng.next() as usize % n_inputs).collect();
-                            let invert: Vec<bool> = (0..k).map(|_| rng.next() % 2 == 0).collect();
+                            let invert: Vec<bool> = (0..k).map(|_| rng.next().is_multiple_of(2)).collect();
                             FanoutEntry {
                                 input_indices,
                                 invert,

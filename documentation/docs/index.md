@@ -13,9 +13,10 @@ total Shannon entropy related to information loss at logic gates.
 - Rebuild Verilog from the current state.
 - Render DAG images with Matplotlib and NetworkX.
 - Apply the `ENERGY_ORIENTED` and `DEPTH_ORIENTED` methods with the bundled
-  parallel Rust transformer.
-- Compute Shannon entropy with the bundled Rust simulator, served by a
-  persistent process for repeated evaluations.
+  Rust transformer.
+- Compute Shannon entropy with the bundled Rust simulator, on the video card
+  whenever that is faster, served by a persistent process for repeated
+  evaluations.
 - Query the entropic energy of every gate in a single run (`gate_energies`).
 - Aggregate and plot entropy loss by topological level
   (`entropy_by_level`, `plot_entropy_by_level`), with a columnar output for

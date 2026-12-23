@@ -1,4 +1,8 @@
-"""Depth-oriented and energy-oriented fanout-chain optimizations."""
+"""Depth-oriented and energy-oriented fanout-chain optimizations.
+
+Reference implementation, used when the ``eo_do_rs`` binary is not built. Both
+produce the same circuits.
+"""
 
 from __future__ import annotations
 
@@ -215,10 +219,8 @@ def _choose(
 
 
 def _add_wire_fanout(node: Node, local_fanin_idx: int) -> int:
-    """
-    Garante que *node* tenha um fanout WIRE (op="-") que repassa o input
-    local_fanin_idx sem inversao.  Retorna o indice do fanout (novo ou existente).
-    """
+    """Index of the wire output of *node* that forwards fanin ``local_fanin_idx``
+    unchanged, added if there is none yet."""
     fanout = node["fanout"]
     for i, entry in enumerate(fanout):
         if (
@@ -267,15 +269,11 @@ def _make_chain(
     choices: list[int],
     node_by_id: NodeLookup,
 ) -> tuple[bool, set[int]]:
-    """
-    Constroi uma cadeia de fanouts a partir de source_ref.
+    """Chain the nodes in ``choices`` from ``source_ref``.
 
-    choices[0] mantem a ligacao direta com source_ref.
-    Para cada choices[i] (i >= 1): adiciona um fanout WIRE em choices[i-1]
-    que repassa o sinal de source_ref, e recabeia choices[i] para ler desse WIRE.
-
-    carry_fanin_idx rastreia, em cada passo, qual indice LOCAL no no anterior
-    carrega o sinal repassado de source_ref.
+    ``choices[0]`` keeps reading ``source_ref``. Each later node reads it from a
+    wire output added to the node before. Returns whether anything changed and
+    the ids of the rewired nodes.
     """
     if not choices:
         return False, set()
@@ -283,7 +281,7 @@ def _make_chain(
     changed = False
     rewired_children: set[int] = set()
     previous_id: int | None = None
-    # indice local no `previous_id` que carrega o sinal de source_ref
+    # Fanin position of `previous_id` that carries the source's signal.
     carry_fanin_idx: int | None = None
 
     for index, child_id in enumerate(choices):
@@ -291,7 +289,6 @@ def _make_chain(
         child_fanin = child_node["fanin"]
 
         if index == 0:
-            # choices[0] le source_ref diretamente; apenas localiza o indice de carry.
             for k, (src, _out) in enumerate(child_fanin):
                 if (src, _out) == source_ref:
                     carry_fanin_idx = k
@@ -303,10 +300,8 @@ def _make_chain(
 
             prev_node = node_by_id[previous_id]
 
-            # Adiciona WIRE no no anterior que repassa o sinal de source_ref.
             wire_idx = _add_wire_fanout(prev_node, carry_fanin_idx)
 
-            # Recabeia child: entradas source_ref -> [previous_id, wire_idx].
             for ref in child_fanin:
                 if (ref[0], ref[1]) == source_ref:
                     ref[0] = previous_id
@@ -316,8 +311,6 @@ def _make_chain(
 
             _normalize_node_fanin(child_node)
 
-            # Atualiza carry para a proxima iteracao: acha o indice local
-            # de [previous_id, wire_idx] no fanin normalizado.
             carry_fanin_idx = None
             for k, (src, out) in enumerate(child_node["fanin"]):
                 if src == previous_id and out == wire_idx:
@@ -377,23 +370,13 @@ def _build_dependency_index(
     return children_by_id, predecessors_by_id
 
 
-def _build_node_children_and_indegree(
-    nodes: list[Node],
-    pis: list[int],
-    node_by_id: NodeLookup,
-) -> tuple[NodeChildrenIndex, dict[int, int]]:
-    children_by_id, predecessors_by_id = _build_dependency_index(nodes, pis, node_by_id)
-    indegree = {
-        node_id: len(predecessors)
-        for node_id, predecessors in predecessors_by_id.items()
-    }
-    return children_by_id, indegree
-
-
 def _topological_node_ids(
     children_by_id: NodeChildrenIndex,
-    indegree: dict[int, int],
+    predecessors_by_id: NodePredecessorIndex,
 ) -> list[int]:
+    """Node ids with every node after the ones it reads, lowest id first."""
+
+    indegree = {node_id: len(ids) for node_id, ids in predecessors_by_id.items()}
     ready: list[int] = [node_id for node_id, count in indegree.items() if count == 0]
     heapq.heapify(ready)
 
@@ -408,7 +391,7 @@ def _topological_node_ids(
                 heapq.heappush(ready, child_id)
 
     if len(ordered) != len(indegree):
-        raise ValueError("Transformation created a cycle in the circuit overview")
+        raise ValueError("The circuit overview contains a cycle")
     return ordered
 
 
@@ -418,11 +401,7 @@ def _rebuild_level_state(
     node_by_id: NodeLookup,
 ) -> tuple[int, NodeChildrenIndex, NodePredecessorIndex]:
     children_by_id, predecessors_by_id = _build_dependency_index(nodes, pis, node_by_id)
-    indegree = {
-        node_id: len(predecessors)
-        for node_id, predecessors in predecessors_by_id.items()
-    }
-    ordered_ids = _topological_node_ids(children_by_id, indegree)
+    ordered_ids = _topological_node_ids(children_by_id, predecessors_by_id)
 
     pi_set = set(pis)
     max_depth = 0
@@ -457,12 +436,13 @@ def _computed_node_level(
 
 def _refresh_dependency_index_for_nodes(
     node_ids: set[int],
-    pis: list[int],
+    pi_set: set[int],
     node_by_id: NodeLookup,
     children_by_id: NodeChildrenIndex,
     predecessors_by_id: NodePredecessorIndex,
 ) -> None:
-    pi_set = set(pis)
+    """Bring the dependency indexes in line with the fanin of rewired nodes."""
+
     for node_id in node_ids:
         old_predecessors = predecessors_by_id[node_id]
         new_predecessors = _node_predecessor_ids(
@@ -481,12 +461,13 @@ def _refresh_dependency_index_for_nodes(
 
 def _propagate_levels(
     start_ids: set[int],
-    pis: list[int],
+    pi_set: set[int],
     node_by_id: NodeLookup,
     children_by_id: NodeChildrenIndex,
     current_depth: int,
 ) -> int:
-    pi_set = set(pis)
+    """Update the levels downstream of ``start_ids`` and return the new depth."""
+
     queue = deque(
         sorted(start_ids, key=lambda node_id: (_node_level(node_by_id[node_id]), node_id))
     )
@@ -519,16 +500,15 @@ def _recompute_levels_and_support(
     nodes: list[Node],
     pis: list[int],
     node_by_id: NodeLookup,
-) -> int:
+) -> None:
     """Rebuild topological levels and PI supports after rewiring."""
 
     pi_set = set(pis)
-    children_by_id, indegree = _build_node_children_and_indegree(nodes, pis, node_by_id)
-    ordered_ids = _topological_node_ids(children_by_id, indegree)
+    children_by_id, predecessors_by_id = _build_dependency_index(nodes, pis, node_by_id)
+    ordered_ids = _topological_node_ids(children_by_id, predecessors_by_id)
 
     level_by_id: dict[int, int] = {}
     support_by_id: dict[int, set[int]] = {}
-    max_depth = 0
 
     for node_id in ordered_ids:
         node = node_by_id[node_id]
@@ -550,11 +530,8 @@ def _recompute_levels_and_support(
         node["suport"] = sorted(support_set)
         level_by_id[node_id] = level
         support_by_id[node_id] = support_set
-        if level > max_depth:
-            max_depth = level
 
     nodes.sort(key=lambda node: int(node["id"]))
-    return max_depth
 
 
 def _select_depth_oriented(valid_children: list[int]) -> list[int]:
@@ -599,12 +576,13 @@ def _build_chain(
     overview["pis"] = pis
     overview["pos"] = pos
 
+    pi_set = set(pis)
     node_by_id = _build_node_lookup(overview.get("nodes"))
-    if set(node_by_id) & set(pis):
-        overlap = sorted(set(node_by_id) & set(pis))
+    overlap = sorted(pi_set.intersection(node_by_id))
+    if overlap:
         raise ValueError(f"Primary inputs and nodes share IDs: {overlap}")
     for output_id in pos:
-        if output_id not in set(pis) | set(node_by_id):
+        if output_id not in pi_set and output_id not in node_by_id:
             raise ValueError(f"Overview output id has no source signal: {output_id}")
 
     nodes = list(node_by_id.values())
@@ -660,14 +638,14 @@ def _build_chain(
 
             _refresh_dependency_index_for_nodes(
                 rewired_children,
-                pis,
+                pi_set,
                 node_by_id,
                 node_children_by_id,
                 predecessors_by_id,
             )
             current_depth = _propagate_levels(
                 rewired_children,
-                pis,
+                pi_set,
                 node_by_id,
                 node_children_by_id,
                 current_depth,

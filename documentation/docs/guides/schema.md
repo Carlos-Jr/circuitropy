@@ -44,10 +44,10 @@ though the current Rust simulators only accept the fanout representation.
 ```python
 from circuitropy import Circuitropy
 
-tb = Circuitropy.from_json("circuit.json")   # accepts v1 or v2, validates
+tb = Circuitropy.from_json("circuit.json")   # accepts v0, v1 or v2, validates
 tb.to_json("out.json", metadata={"source": "epfl"})   # writes v2
 tb.validate_schema()                          # raises SchemaError on problems
-doc = Circuitropy.upgrade_schema(legacy_dict) # v1 dict → v2 document
+doc = Circuitropy.upgrade_schema(legacy_dict) # v0/v1 dict → v2 document
 ```
 
 Lower-level functions live in `circuitropy.schema`:
@@ -57,16 +57,18 @@ plus the constants `SCHEMA_NAME`, `SCHEMA_VERSION` and `SUPPORTED_OPS`.
 ## Validation
 
 `validate_schema()` / `validate_document()` run the same structural checks as
-the Rust simulators, but in Python, *before* a simulation is launched:
+the Rust simulator, but in Python, *before* a simulation is launched:
 
 - required keys and types on the document and each node;
 - unique node IDs, and no collision with primary-input IDs;
 - every `fanin` reference resolves to a known signal, and its output index is
   valid for the source node (primary inputs only expose output 0);
-- `fanout` entries: `input`/`invert` same length, indexes within the fanin,
-  `op` in `&`, `|`, `^`, `M`, `-`;
+- `fanout` entries: at least one input, `input`/`invert` same length, indexes
+  within the fanin, inversion flags `0` or `1`, `op` in `&`, `|`, `^`, `M`
+  (odd number of inputs) or `-` (exactly one input);
 - `level` ≥ 1 and strictly greater than the level of every fanin node;
-- `suport` entries are primary-input IDs;
+- `suport` entries are distinct primary-input IDs and cover everything the fanin
+  depends on;
 - every `pos` entry references a known signal.
 
 All problems are collected and reported at once in

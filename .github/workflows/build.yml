@@ -1,0 +1,117 @@
+name: Build distributions
+
+# Shared by CI and the release, so that a pull request exercises exactly what
+# gets published.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Wheel (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build in the manylinux container
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/io:ro" -v "$PWD/dist:/out" -w /io \
+            "quay.io/pypa/manylinux_2_28_${{ matrix.arch }}" \
+            scripts/build_linux_wheel.sh /out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-wheel-${{ matrix.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
+          overwrite: true
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: |
+          python -m pip install build twine
+          python -m build --sdist
+          twine check --strict dist/*
+
+      - name: Check the contents
+        shell: bash
+        run: |
+          tar -tzf dist/*.tar.gz | sed 's|^[^/]*/||' > contents.txt
+          for file in CHANGELOG.md tests/fixtures/half_adder.v \
+            circuitropy/iron_circuit_sim/{Cargo.toml,Cargo.lock,src/main.rs} \
+            circuitropy/eo_do_rs/{Cargo.toml,Cargo.lock,src/main.rs}; do
+            grep -qxF "$file" contents.txt || { echo "missing from the sdist: $file"; exit 1; }
+          done
+          if grep -E '^circuitropy/bin/|(^|/)target/' contents.txt; then
+            echo "build outputs in the sdist"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  smoke:
+    name: Installed wheel (${{ matrix.arch }})
+    needs: wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-wheel-${{ matrix.arch }}
+          path: dist
+
+      - name: Check the metadata
+        run: pipx run twine check --strict dist/*.whl
+
+      # A slim image has neither Rust nor Vulkan, like many a user's machine. The
+      # repository is mounted away from the working directory, so that the
+      # installed package is what gets imported.
+      - name: Install and run
+        run: |
+          docker run --rm -i -v "$PWD:/io:ro" -w /tmp \
+            -e CIRCUITROPY_EODO_BACKEND=rust python:3.12-slim bash -euo pipefail <<'SCRIPT'
+          pip install /io/dist/*.whl
+          circuitropy doctor
+          circuitropy analyze /io/tests/fixtures/half_adder.v | tee analyze.txt
+          grep -q '^entropy: 3\.754888 bits' analyze.txt
+          # The same numbers as a build from source, from the packaged binary
+          # itself (the CLI needs ABC to read AIGER).
+          sim=$(python -c 'from circuitropy.iron_server import _BINARY; print(_BINARY)')
+          "$sim" /io/tests/fixtures/half_adder.aag --mode full -o counts.txt | tee total.txt
+          grep -q '^total_circuit_entropy = 2\.877444 bits' total.txt
+          circuitropy optimize /io/tests/fixtures/half_adder.v --method eo -o eo.json
+          SCRIPT

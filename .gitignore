@@ -209,6 +209,8 @@ marimo/_lsp/
 __marimo__/
 
 # Circuitropy generated artifacts
+# Binaries staged into the Linux wheels.
+/circuitropy/bin/
 /dag_*.png
 /entropy_results.csv
 /testes_halfadder/

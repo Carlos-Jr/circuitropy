@@ -7,7 +7,7 @@ and generated site separate from the Python package.
 ## Install documentation dependencies
 
 ```bash
-python -m pip install -r documentation/requirements-docs.txt
+python -m pip install -e ".[docs]"
 ```
 
 ## Serve locally

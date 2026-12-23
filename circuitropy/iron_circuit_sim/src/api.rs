@@ -3,20 +3,24 @@
 //! Saidas: `Vec<NodeResult>` ou erro tipado como `String`, sem process::exit.
 
 use crate::circuit::Circuit;
+use crate::host_memory;
 use crate::sim::chunk::{
-    effective_block_size, estimate_peak_live_vectors, input_histogram_bytes,
-    output_histogram_bytes, simulate_chunk,
+    effective_block_size, input_histogram_bytes, output_histogram_bytes, simulate_schedule,
 };
 use crate::sim::full::process_circuit;
+use crate::sim::schedule::Schedule;
 use crate::sim::shared::NodeResult;
 
-/// Auto mode runs full simulation only up to this local support; beyond it a
-/// 2^support truth table per signal stops being obviously safe.
+/// Automatic modes run full simulation only up to this local support; beyond it
+/// a 2^support truth table per signal stops being obviously safe.
 pub const AUTO_FULL_MAX_SUPPORT: usize = 25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimMode {
+    /// Pick the backend expected to finish first, the GPU included.
     Auto,
+    /// Like `Auto`, but never on the GPU.
+    Cpu,
     Full,
     Chunk,
     /// Same sweep as `Chunk`, executed on the GPU through wgpu.
@@ -27,11 +31,12 @@ impl SimMode {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "auto" => Ok(Self::Auto),
+            "cpu" => Ok(Self::Cpu),
             "full" => Ok(Self::Full),
             "chunk" => Ok(Self::Chunk),
             "gpu" => Ok(Self::Gpu),
             other => Err(format!(
-                "Invalid mode: {} (expected auto, full, chunk, or gpu)",
+                "Invalid mode: {} (expected auto, cpu, full, chunk, or gpu)",
                 other
             )),
         }
@@ -60,14 +65,48 @@ impl Default for SimOptions {
     }
 }
 
+/// The engine that produced a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Full,
+    Chunk,
+    Gpu,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Chunk => "chunk",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+pub struct Simulation {
+    pub results: Vec<NodeResult>,
+    pub backend: Backend,
+    /// The `(start, count)` window of the global truth table that was swept.
+    /// `None` in full mode, which works on each gate's own table.
+    pub window: Option<(u64, u64)>,
+}
+
 /// Simulate the circuit and return per-gate joint counts.
 ///
-/// `Auto` picks full when the largest support is at most
-/// `AUTO_FULL_MAX_SUPPORT` (and no explicit range was given), otherwise it
-/// falls back to a chunk sweep of the whole truth table. Errors are returned
-/// as strings; nothing here exits the process.
+/// See [`simulate_with_backend`], which also tells which engine ran.
 pub fn simulate(circuit: &Circuit, opts: &SimOptions) -> Result<Vec<NodeResult>, String> {
-    let max_support = max_support_len(circuit);
+    simulate_with_backend(circuit, opts).map(|simulation| simulation.results)
+}
+
+/// Simulate the circuit with the engine `opts.mode` asks for.
+///
+/// `Auto` and `Cpu` estimate the work of each engine and take the cheapest;
+/// `Auto` includes the GPU and falls back to the CPU if it fails. Whatever they
+/// pick, a whole-table run of a circuit whose supports all fit
+/// [`AUTO_FULL_MAX_SUPPORT`] returns the counts full mode would.
+///
+/// Errors are returned as strings; nothing here exits the process.
+pub fn simulate_with_backend(circuit: &Circuit, opts: &SimOptions) -> Result<Simulation, String> {
     match opts.mode {
         SimMode::Full => {
             if opts.start.is_some() || opts.count.is_some() || opts.block_size.is_some() {
@@ -75,30 +114,200 @@ pub fn simulate(circuit: &Circuit, opts: &SimOptions) -> Result<Vec<NodeResult>,
                     "start/count/block_size cannot be combined with full mode",
                 ));
             }
-            simulate_full_checked(circuit, max_support, opts.enforce_memory)
+            run_full(circuit, opts)
         }
-        SimMode::Chunk => simulate_chunk_checked(circuit, opts),
-        SimMode::Gpu => simulate_gpu_checked(circuit, opts),
-        SimMode::Auto => {
-            if opts.start.is_some() || opts.count.is_some() {
-                simulate_chunk_checked(circuit, opts)
-            } else if max_support <= AUTO_FULL_MAX_SUPPORT {
-                simulate_full_checked(circuit, max_support, opts.enforce_memory)
-            } else {
-                simulate_chunk_checked(circuit, opts)
-            }
-        }
+        SimMode::Chunk => run_chunk(circuit, opts),
+        SimMode::Gpu => run_gpu(circuit, opts),
+        SimMode::Auto | SimMode::Cpu => run_cheapest(circuit, opts),
     }
 }
 
-fn simulate_full_checked(
-    circuit: &Circuit,
-    max_support: usize,
-    enforce_memory: bool,
-) -> Result<Vec<NodeResult>, String> {
+fn run_full(circuit: &Circuit, opts: &SimOptions) -> Result<Simulation, String> {
+    let max_support = max_support_len(circuit);
     ensure_full_mode_supported(max_support)?;
-    enforce_full_memory_budget(circuit, max_support, enforce_memory)?;
-    Ok(process_circuit(circuit))
+    enforce_full_memory_budget(circuit, max_support, opts.enforce_memory)?;
+    Ok(Simulation {
+        results: process_circuit(circuit),
+        backend: Backend::Full,
+        window: None,
+    })
+}
+
+/// Run the sweep on the GPU. The device sizes its own tiles from the memory it
+/// reports, so the host-side memory guard does not apply; `block_size` is a
+/// CPU-only knob and is rejected rather than silently ignored.
+#[cfg(feature = "gpu")]
+fn run_gpu(circuit: &Circuit, opts: &SimOptions) -> Result<Simulation, String> {
+    if opts.block_size.is_some() {
+        return Err(String::from(
+            "block_size is a CPU chunk parameter and cannot be combined with gpu mode; \
+             the GPU sizes its tiles from the memory the device reports",
+        ));
+    }
+    let (start, count) = resolve_range(circuit, opts)?;
+    Ok(Simulation {
+        results: crate::sim::gpu::simulate_gpu(circuit, start, count)?,
+        backend: Backend::Gpu,
+        window: Some((start, count)),
+    })
+}
+
+#[cfg(not(feature = "gpu"))]
+fn run_gpu(_circuit: &Circuit, _opts: &SimOptions) -> Result<Simulation, String> {
+    Err(String::from(
+        "This build has no GPU backend: circuit_sim was compiled without the `gpu` feature. \
+         Rebuild with `cargo build --release` (the feature is on by default).",
+    ))
+}
+
+fn run_chunk(circuit: &Circuit, opts: &SimOptions) -> Result<Simulation, String> {
+    let (start, count) = resolve_range(circuit, opts)?;
+    if opts.block_size == Some(0) {
+        return Err(String::from("block size must be greater than zero"));
+    }
+    let schedule = Schedule::new(circuit);
+    let block = effective_block_size(count, schedule.n_slots, opts.block_size);
+    enforce_chunk_memory_budget(
+        circuit,
+        schedule.n_slots as usize,
+        block.min(count).div_ceil(64),
+        opts.enforce_memory,
+    )?;
+    Ok(Simulation {
+        results: simulate_schedule(circuit, &schedule, start, count, block),
+        backend: Backend::Chunk,
+        window: Some((start, count)),
+    })
+}
+
+/// Relative cost of one gate-vector in full mode, taking a chunk sweep as 1:
+/// its tables outgrow the cache and have to be expanded between supports.
+const FULL_MODE_COST: f64 = 4.0;
+
+/// What the GPU costs before the first vector, in gate-vectors the CPU could
+/// have simulated meanwhile: opening the device, once per process, and setting
+/// up each run.
+#[cfg(feature = "gpu")]
+const GPU_OPEN_COST: f64 = 6e9;
+#[cfg(feature = "gpu")]
+const GPU_RUN_COST: f64 = 5e8;
+
+/// Conservative GPU speedup over a CPU chunk sweep of the same vectors.
+#[cfg(feature = "gpu")]
+const GPU_SPEEDUP: f64 = 3.0;
+
+/// Run on the engine with the lowest estimated cost, in gate-vectors.
+///
+/// Full mode visits 2^support vectors per gate and the sweeps visit the same
+/// `count` for every gate, so which one wins depends on how local the circuit
+/// is. The constants only have to rank the engines: a wrong guess costs time,
+/// never precision.
+fn run_cheapest(circuit: &Circuit, opts: &SimOptions) -> Result<Simulation, String> {
+    let partial = opts.start.is_some() || opts.count.is_some();
+    let full_allowed = !partial
+        && opts.block_size.is_none()
+        && max_support_len(circuit) <= AUTO_FULL_MAX_SUPPORT;
+    let sweep = resolve_range(circuit, opts);
+    let sweep_cost = match &sweep {
+        Ok((_, count)) => circuit.gates.len() as f64 * *count as f64,
+        Err(e) if !full_allowed => return Err(e.clone()),
+        Err(_) => f64::INFINITY,
+    };
+    let full_cost = if full_allowed {
+        let vectors = circuit.gates.values().map(|g| (g.support.len() as f64).exp2());
+        FULL_MODE_COST * vectors.sum::<f64>()
+    } else {
+        f64::INFINITY
+    };
+
+    let on_gpu = if opts.mode == SimMode::Auto && opts.block_size.is_none() {
+        try_gpu(circuit, opts, sweep_cost, full_cost.min(sweep_cost))
+    } else {
+        None
+    };
+    let mut simulation = match on_gpu {
+        Some(done) => done,
+        None if full_cost <= sweep_cost => run_full(circuit, opts)?,
+        None => run_chunk(circuit, opts)?,
+    };
+
+    if full_allowed && simulation.backend != Backend::Full {
+        rescale_to_support(circuit, &mut simulation.results);
+    }
+    Ok(simulation)
+}
+
+/// Run `work`, typically reading the circuit, opening the video card meanwhile
+/// when `mode` needs it for certain. `auto` has to see the circuit first.
+pub(crate) fn open_gpu_during<T>(mode: SimMode, work: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "gpu")]
+    if mode == SimMode::Gpu {
+        return crate::sim::gpu::open_during(work);
+    }
+    #[cfg(not(feature = "gpu"))]
+    let _ = mode;
+    work()
+}
+
+/// Run on the GPU if it is expected to win; `None` leaves the run to the CPU.
+#[cfg(feature = "gpu")]
+fn try_gpu(
+    circuit: &Circuit,
+    opts: &SimOptions,
+    sweep_cost: f64,
+    cpu_cost: f64,
+) -> Option<Simulation> {
+    if !gpu_is_cheaper(circuit, sweep_cost, cpu_cost) {
+        return None;
+    }
+    run_gpu(circuit, opts)
+        .inspect_err(|e| eprintln!("  GPU run failed, falling back to the CPU: {}", e))
+        .ok()
+}
+
+#[cfg(not(feature = "gpu"))]
+fn try_gpu(_: &Circuit, _: &SimOptions, _: f64, _: f64) -> Option<Simulation> {
+    None
+}
+
+/// Whether to hand a run to the GPU, opening the device once it has paid off.
+///
+/// A closed device is charged against everything the GPU would have saved since
+/// the process started, so a server fed many medium-sized circuits ends up
+/// opening it even though no single one of them would justify that.
+#[cfg(feature = "gpu")]
+fn gpu_is_cheaper(circuit: &Circuit, sweep_cost: f64, cpu_cost: f64) -> bool {
+    use crate::sim::gpu;
+    use std::sync::{Mutex, PoisonError};
+
+    static MISSED_SAVINGS: Mutex<f64> = Mutex::new(0.0);
+
+    let saving = cpu_cost - GPU_RUN_COST - sweep_cost / GPU_SPEEDUP;
+    if saving <= 0.0 || gpu::program::unsupported(circuit).is_some() {
+        return false;
+    }
+    if !gpu::is_open() {
+        let mut missed = MISSED_SAVINGS.lock().unwrap_or_else(PoisonError::into_inner);
+        *missed += saving;
+        if *missed < GPU_OPEN_COST {
+            return false;
+        }
+    }
+    gpu::shared().is_ok_and(|device| device.info().is_hardware())
+}
+
+/// Turn whole-table counts into the counts over each gate's own support, which
+/// is what full mode reports. A gate does not depend on the PIs outside its
+/// support, so every count is an exact multiple of the scale removed here.
+fn rescale_to_support(circuit: &Circuit, results: &mut [NodeResult]) {
+    for r in results {
+        let free_pis = circuit.pis.len() - circuit.gates[&r.gate_id].support.len();
+        r.total >>= free_pis;
+        for count in r.input_joint.iter_mut().chain(&mut r.output_joint) {
+            debug_assert_eq!(*count >> free_pis << free_pis, *count);
+            *count >>= free_pis;
+        }
+    }
 }
 
 /// Resolve and validate the truth-table range a sweep should cover. Shared by
@@ -114,63 +323,6 @@ fn resolve_range(circuit: &Circuit, opts: &SimOptions) -> Result<(u64, u64), Str
         return Err(message);
     }
     Ok((start, count))
-}
-
-/// Run the sweep on the GPU. The device sizes its own tiles from the memory it
-/// reports, so the host-side memory guard does not apply; `block_size` is a
-/// CPU-only knob and is rejected rather than silently ignored.
-#[cfg(feature = "gpu")]
-fn simulate_gpu_checked(circuit: &Circuit, opts: &SimOptions) -> Result<Vec<NodeResult>, String> {
-    if opts.block_size.is_some() {
-        return Err(String::from(
-            "block_size is a CPU chunk parameter and cannot be combined with gpu mode; \
-             the GPU sizes its tiles from the memory the device reports",
-        ));
-    }
-    let (start, count) = resolve_range(circuit, opts)?;
-    crate::sim::gpu::simulate_gpu(circuit, start, count)
-}
-
-#[cfg(not(feature = "gpu"))]
-fn simulate_gpu_checked(_circuit: &Circuit, _opts: &SimOptions) -> Result<Vec<NodeResult>, String> {
-    Err(String::from(
-        "This build has no GPU backend: circuit_sim was compiled without the `gpu` feature. \
-         Rebuild with `cargo build --release` (the feature is on by default).",
-    ))
-}
-
-fn simulate_chunk_checked(circuit: &Circuit, opts: &SimOptions) -> Result<Vec<NodeResult>, String> {
-    let (start, count) = resolve_range(circuit, opts)?;
-    if opts.block_size == Some(0) {
-        return Err(String::from("block size must be greater than zero"));
-    }
-    let block = effective_block_size(count, opts.block_size);
-
-    let threads = rayon::current_num_threads();
-    let peak_vectors = estimate_peak_live_vectors(circuit);
-    let in_hist_bytes = input_histogram_bytes(circuit);
-    let out_hist_bytes = output_histogram_bytes(circuit);
-    let block_words = block.min(count).div_ceil(64);
-    let estimated_bytes = threads as u128
-        * (peak_vectors as u128 * block_words as u128 * 8 + in_hist_bytes)
-        + out_hist_bytes;
-    eprintln!(
-        "  Estimated peak memory: {} ({} threads × ({} live vectors × {} words/block + input histograms) + final output histograms); independent of total count",
-        format_bytes(estimated_bytes),
-        threads,
-        peak_vectors,
-        block_words
-    );
-    enforce_memory_budget(
-        estimated_bytes,
-        peak_vectors,
-        threads,
-        in_hist_bytes,
-        out_hist_bytes,
-        opts.enforce_memory,
-    )?;
-
-    Ok(simulate_chunk(circuit, start, count, block))
 }
 
 pub fn max_support_len(circuit: &Circuit) -> usize {
@@ -231,99 +383,93 @@ pub fn ensure_full_mode_supported(max_support: usize) -> Result<(), String> {
 }
 
 /// Full mode materializes a truth table of 2^max_support bits per live signal.
-/// Estimate the peak the same way chunk mode does (peak live signals × bytes per
-/// table) and refuse to OOM, mirroring the chunk memory guard.
+/// Estimate the peak as live signals × bytes per table, plus the histograms.
 fn enforce_full_memory_budget(
     circuit: &Circuit,
     max_support: usize,
     enforce_memory: bool,
 ) -> Result<(), String> {
-    let peak_tables = estimate_peak_live_vectors(circuit) as u128;
+    let live_tables = Schedule::new(circuit).n_slots;
     let bytes_per_table = (1u128 << max_support).div_ceil(8);
     let histogram_bytes = input_histogram_bytes(circuit) + output_histogram_bytes(circuit);
-    let estimated_bytes = peak_tables * bytes_per_table + histogram_bytes;
+    let estimated_bytes = u128::from(live_tables) * bytes_per_table + histogram_bytes;
 
     eprintln!(
         "  Estimated full-mode peak memory: {} ({} live truth tables × 2^{} bits + histograms)",
         format_bytes(estimated_bytes),
-        peak_tables,
+        live_tables,
         max_support
     );
-
-    if !enforce_memory {
-        return Ok(());
-    }
-    let Some(available) = available_memory_bytes() else {
-        return Ok(());
-    };
-    if estimated_bytes <= available as u128 {
-        return Ok(());
-    }
-    if std::env::var_os("CIRCUIT_SIM_FORCE_MEM").is_some() {
-        eprintln!(
-            "  WARNING: estimated full-mode peak memory {} exceeds available memory {}; continuing because CIRCUIT_SIM_FORCE_MEM is set",
-            format_bytes(estimated_bytes),
-            format_bytes(available as u128)
-        );
-        return Ok(());
-    }
-
-    Err(format!(
-        "Estimated full-mode peak memory {} exceeds available memory {}. Use chunk mode to process the truth table in slices. Set CIRCUIT_SIM_FORCE_MEM=1 to bypass this check.",
-        format_bytes(estimated_bytes),
-        format_bytes(available as u128)
-    ))
+    enforce_memory_budget(estimated_bytes, enforce_memory, |_| {
+        String::from("Use chunk mode to process the truth table in slices.")
+    })
 }
 
 /// Signal vectors dominate block memory; per-thread input-histogram
 /// accumulators and the one-time output histograms are included, other
 /// bookkeeping is negligible.
+fn enforce_chunk_memory_budget(
+    circuit: &Circuit,
+    live_signals: usize,
+    block_words: u64,
+    enforce_memory: bool,
+) -> Result<(), String> {
+    let threads = rayon::current_num_threads();
+    let in_hist_bytes = input_histogram_bytes(circuit);
+    let out_hist_bytes = output_histogram_bytes(circuit);
+    let estimated_bytes = threads as u128
+        * (live_signals as u128 * u128::from(block_words) * 8 + in_hist_bytes)
+        + out_hist_bytes;
+    eprintln!(
+        "  Estimated peak memory: {} ({} threads × ({} live vectors × {} words/block + input histograms) + final output histograms); independent of total count",
+        format_bytes(estimated_bytes),
+        threads,
+        live_signals,
+        block_words
+    );
+    enforce_memory_budget(estimated_bytes, enforce_memory, |available| {
+        match suggested_max_block(live_signals, threads, in_hist_bytes, out_hist_bytes, available) {
+            Some(block) => format!(
+                "The largest power-of-two block size that fits is {}.",
+                block
+            ),
+            None => String::from(
+                "Even minimal blocks do not fit; reduce RAYON_NUM_THREADS or use a machine with more memory.",
+            ),
+        }
+    })
+}
+
+/// Refuse a run estimated to need more memory than the host has available.
+/// `advice` receives the available bytes and says what to change.
 fn enforce_memory_budget(
     estimated_bytes: u128,
-    peak_vectors: usize,
-    threads: usize,
-    in_hist_bytes: u128,
-    out_hist_bytes: u128,
     enforce_memory: bool,
+    advice: impl FnOnce(u64) -> String,
 ) -> Result<(), String> {
     if !enforce_memory {
         return Ok(());
     }
-    let Some(available) = available_memory_bytes() else {
+    // Platforms that do not report available memory skip the check.
+    let Some(available) = host_memory::available_bytes() else {
         return Ok(());
     };
-    if estimated_bytes <= available as u128 {
+    if estimated_bytes <= u128::from(available) {
         return Ok(());
     }
-    if std::env::var_os("CIRCUIT_SIM_FORCE_MEM").is_some() {
-        eprintln!(
-            "  WARNING: estimated peak memory {} exceeds available memory {}; continuing because CIRCUIT_SIM_FORCE_MEM is set",
-            format_bytes(estimated_bytes),
-            format_bytes(available as u128)
-        );
-        return Ok(());
-    }
-
-    let suggestion = match suggested_max_block(
-        peak_vectors,
-        threads,
-        in_hist_bytes,
-        out_hist_bytes,
-        available,
-    ) {
-        Some(block) => format!(
-            "The largest power-of-two block size that fits is {}.",
-            block
-        ),
-        None => String::from(
-            "Even minimal blocks do not fit; reduce RAYON_NUM_THREADS or use a machine with more memory.",
-        ),
-    };
-    Err(format!(
-        "Estimated peak memory {} exceeds available memory {}. {} Set CIRCUIT_SIM_FORCE_MEM=1 to bypass this check.",
+    let excess = format!(
+        "estimated peak memory {} exceeds available memory {}",
         format_bytes(estimated_bytes),
-        format_bytes(available as u128),
-        suggestion
+        format_bytes(u128::from(available))
+    );
+    if std::env::var_os("CIRCUIT_SIM_FORCE_MEM").is_some() {
+        eprintln!("  WARNING: {}; continuing because CIRCUIT_SIM_FORCE_MEM is set", excess);
+        return Ok(());
+    }
+    Err(format!(
+        "Not enough memory: {}. {} Set CIRCUIT_SIM_FORCE_MEM=1 to bypass this check.",
+        excess,
+        advice(available)
     ))
 }
 
@@ -349,19 +495,6 @@ fn suggested_max_block(
         return None;
     }
     Some(1u64 << (63 - max_vectors.leading_zeros()))
-}
-
-/// MemAvailable from /proc/meminfo, in bytes. Returns None when the file is
-/// not readable (non-Linux platforms), in which case the check is skipped.
-fn available_memory_bytes() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in meminfo.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
-            return Some(kb * 1024);
-        }
-    }
-    None
 }
 
 pub fn format_bytes(bytes: u128) -> String {
@@ -446,6 +579,48 @@ mod tests {
         assert_eq!(full, chunk);
         assert_eq!(full[0].input_joint, vec![1, 1, 1, 1]);
         assert_eq!(full[0].output_joint, vec![3, 1]);
+    }
+
+    /// PIs 0..n_pis; an AND of the first two, then an XOR of that with PI 2.
+    fn local_circuit(n_pis: u32) -> Circuit {
+        let pis: Vec<String> = (0..n_pis).map(|i| i.to_string()).collect();
+        let json = format!(
+            r#"{{"file_name":"t","pis":[{}],"pos":[101],"nodes":[
+                {{"id":100,"fanin":[[0,0],[1,0]],"fanout":[{{"input":[0,1],"invert":[0,1],"op":"&"}}],"level":1,"suport":[0,1]}},
+                {{"id":101,"fanin":[[100,0],[2,0]],"fanout":[{{"input":[0,1],"invert":[0,0],"op":"^"}}],"level":2,"suport":[0,1,2]}}
+            ]}}"#,
+            pis.join(",")
+        );
+        parse_circuit(&json).unwrap().0
+    }
+
+    fn run(circuit: &Circuit, mode: SimMode) -> Simulation {
+        let opts = SimOptions {
+            mode,
+            ..SimOptions::default()
+        };
+        simulate_with_backend(circuit, &opts).unwrap()
+    }
+
+    #[test]
+    fn automatic_modes_follow_the_cheapest_engine() {
+        // Every support is the whole table: sweeping it is the cheaper way.
+        assert_eq!(run(&local_circuit(3), SimMode::Cpu).backend, Backend::Chunk);
+        // Tiny supports out of a table far too large to sweep.
+        for mode in [SimMode::Auto, SimMode::Cpu] {
+            assert_eq!(run(&local_circuit(50), mode).backend, Backend::Full);
+            assert_eq!(run(&local_circuit(100), mode).backend, Backend::Full);
+        }
+    }
+
+    #[test]
+    fn whole_table_counts_rescale_to_the_full_mode_ones() {
+        let circuit = local_circuit(9);
+        let mut swept = run(&circuit, SimMode::Chunk).results;
+        let full = run(&circuit, SimMode::Full).results;
+        assert_ne!(swept, full);
+        rescale_to_support(&circuit, &mut swept);
+        assert_eq!(swept, full);
     }
 
     #[test]

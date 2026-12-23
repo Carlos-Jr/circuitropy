@@ -1,14 +1,16 @@
 //! Objetivo: modo servidor JSONL (stdin/stdout) para chamadas repetidas in-process.
-//! Entradas: uma requisicao JSON por linha (`ping`, `sim`, `exit`).
+//! Entradas: uma requisicao JSON por linha (`ping`, `sim`, `inc_*`, `exit`).
 //! Saidas: uma resposta JSON por linha; a simulacao nunca derruba o servidor.
 
+use std::any::Any;
 use std::io::{self, BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde::Deserialize;
 use serde_json::json;
+use serde_json::value::RawValue;
 
-use crate::api::{simulate, SimMode, SimOptions};
+use crate::api::{open_gpu_during, simulate_with_backend, SimMode, SimOptions};
 use crate::circuit::{load_circuit, parse_circuit, Circuit, FanoutEntry, Op};
 use crate::incremental::IncrementalCircuit;
 use crate::stats::{entropy, local_entropy, total_entropy};
@@ -16,7 +18,8 @@ use crate::stats::{entropy, local_entropy, total_entropy};
 #[derive(Deserialize)]
 struct Request {
     cmd: String,
-    circuit: Option<serde_json::Value>,
+    /// Kept as the raw text of the field, which `parse_circuit` reads directly.
+    circuit: Option<Box<RawValue>>,
     /// Path to a circuit file, as an alternative to the inline `circuit`. This
     /// is how an AIGER netlist reaches the server: `.aig` is binary, so it
     /// cannot travel inside a JSONL field.
@@ -51,10 +54,11 @@ struct FanoutSpec {
 ///
 ///   {"cmd":"ping"}
 ///     → {"ok":true,"pong":true,"version":"..."}
-///   {"cmd":"sim","circuit":{...overview...},"mode":"auto|full|chunk|gpu",
+///   {"cmd":"sim","circuit":{...overview...},"mode":"auto|cpu|full|chunk|gpu",
 ///    "start":u64?,"count":u64?,"block_size":u64?,"per_gate":bool?,
 ///    "force_memory":bool?}
-///     → {"ok":true,"total_entropy":f64,"n_nodes":n,
+///     → {"ok":true,"total_entropy":f64,"n_nodes":n,"n_pis":n,
+///        "backend":"full|chunk|gpu",
 ///        "nodes":[{"gate","n_inputs","n_outputs","total",
 ///                  "input_entropy","output_entropy","energy"}...]?}
 ///   {"cmd":"exit"}
@@ -127,7 +131,7 @@ fn handle_line(line: &str, session: &mut Option<IncrementalCircuit>) -> (serde_j
 /// file's own bytes).
 fn request_circuit(request: &Request, cmd: &str) -> Result<Circuit, String> {
     match (&request.circuit, &request.circuit_file) {
-        (Some(value), None) => parse_circuit(&value.to_string()).map(|(circuit, _)| circuit),
+        (Some(value), None) => parse_circuit(value.get()).map(|(circuit, _)| circuit),
         (None, Some(path)) => load_circuit(path).map(|(circuit, _)| circuit),
         (Some(_), Some(_)) => Err(format!(
             "{} accepts either `circuit` or `circuit_file`, not both",
@@ -142,17 +146,21 @@ fn request_circuit(request: &Request, cmd: &str) -> Result<Circuit, String> {
 }
 
 fn handle_sim(request: &Request) -> serde_json::Value {
-    let circuit = match request_circuit(request, "sim") {
+    // Parsed first to know whether the device can open while the circuit is
+    // read; a circuit error is still reported ahead of a mode error.
+    let mode = request
+        .mode
+        .as_deref()
+        .map_or(Ok(SimMode::Auto), SimMode::parse);
+    let early_mode = *mode.as_ref().unwrap_or(&SimMode::Auto);
+
+    let circuit = match open_gpu_during(early_mode, || request_circuit(request, "sim")) {
         Ok(circuit) => circuit,
         Err(e) => return json!({"ok": false, "error": e}),
     };
-
-    let mode = match request.mode.as_deref() {
-        None => SimMode::Auto,
-        Some(raw) => match SimMode::parse(raw) {
-            Ok(m) => m,
-            Err(e) => return json!({"ok": false, "error": e}),
-        },
+    let mode = match mode {
+        Ok(mode) => mode,
+        Err(e) => return json!({"ok": false, "error": e}),
     };
     let opts = SimOptions {
         mode,
@@ -164,25 +172,23 @@ fn handle_sim(request: &Request) -> serde_json::Value {
 
     // Internal invariants still panic; convert that into an error response so
     // one bad request cannot kill a long-lived server.
-    let outcome = catch_unwind(AssertUnwindSafe(|| simulate(&circuit, &opts)));
-    let results = match outcome {
-        Ok(Ok(results)) => results,
+    let outcome = catch_unwind(AssertUnwindSafe(|| simulate_with_backend(&circuit, &opts)));
+    let simulation = match outcome {
+        Ok(Ok(simulation)) => simulation,
         Ok(Err(e)) => return json!({"ok": false, "error": e}),
         Err(payload) => {
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("internal panic");
+            let message = panic_message(payload.as_ref());
             return json!({"ok": false, "error": format!("internal error: {}", message)});
         }
     };
+    let results = simulation.results;
 
     let mut response = json!({
         "ok": true,
         "total_entropy": total_entropy(&results),
         "n_nodes": results.len(),
         "n_pis": circuit.pis.len(),
+        "backend": simulation.backend.as_str(),
     });
     if request.per_gate {
         let nodes: Vec<serde_json::Value> = results
@@ -206,6 +212,14 @@ fn handle_sim(request: &Request) -> serde_json::Value {
     response
 }
 
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("internal panic")
+}
+
 /// Incremental commands share one session slot. A panic mid-edit could leave
 /// the cached truth tables inconsistent, so on panic the session is discarded
 /// instead of being served in an unknown state.
@@ -220,11 +234,7 @@ fn handle_incremental(
     match outcome {
         Ok(response) => response,
         Err(payload) => {
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("internal panic");
+            let message = panic_message(payload.as_ref());
             *session = None;
             json!({
                 "ok": false,

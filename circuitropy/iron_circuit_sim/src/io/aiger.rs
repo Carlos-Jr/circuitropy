@@ -308,7 +308,7 @@ impl Netlist {
             lit
         );
         ensure!(
-            lit % 2 == 0,
+            lit.is_multiple_of(2),
             "AIGER input literal {} is negated; input literals must be even",
             lit
         );
@@ -347,7 +347,7 @@ impl Netlist {
             lhs
         );
         ensure!(
-            lhs % 2 == 0,
+            lhs.is_multiple_of(2),
             "AIGER AND gate drives negated literal {}; gate outputs must be even",
             lhs
         );

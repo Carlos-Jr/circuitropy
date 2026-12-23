@@ -5,8 +5,21 @@ command. It replaces the old root scripts `run_tests.py` (now
 `circuitropy batch`) and `generate_overviews.py` (now
 `circuitropy analyze <file> -o <file>.json`).
 
-Inputs may be Verilog netlists (`.v`/`.sv`) or Circuitropy JSON circuit
-documents (`.json`, any known schema version).
+Inputs may be Verilog netlists (`.v`/`.sv`), Circuitropy JSON circuit documents
+(`.json`, any known schema version) or, when ABC is installed, binary AIGER
+netlists (`.aig`).
+
+## Entropy options
+
+Every command that computes entropy uses the video card when that is faster and
+the CPU otherwise. The results are identical, and these options override it:
+
+| Option | Effect |
+|---|---|
+| `--gpu` | Always the video card; an error if it cannot run the circuit. |
+| `--no-gpu` | Always the CPU. |
+| `--chunks N`, `--parallel-chunks P` | How to split the run into processes, when `CIRCUITROPY_NO_SERVER=1` is set. See [Shannon Entropy](../guides/entropy.md#splitting-the-run-into-chunks). |
+| `--entropy`, `--no-entropy` | Compute it or not (`analyze`, `compare` and `optimize`). |
 
 ## analyze
 
@@ -55,7 +68,7 @@ rewrite                           390      22     254.8703    0.012
 energy_oriented                   390      35     201.1600    0.021
 ```
 
-Entropy is off by default for `optimize` (each measurement launches the Rust
+Entropy is off by default for `optimize` (each measurement runs the Rust
 simulator); enable it with `--entropy`.
 
 !!! note "Exporting to Verilog re-expands multi-output nodes"
@@ -72,7 +85,7 @@ Sweep a directory of netlists (recursive) into a CSV report — the successor of
 ```bash
 circuitropy batch benchmarks/ -o results.csv
 circuitropy batch benchmarks/ --energy-oriented --images-dir imgs/
-circuitropy batch benchmarks/ --original-only --chunks 4 --parallel-chunks 2
+circuitropy batch benchmarks/ --original-only --no-gpu
 ```
 
 ## visualize
@@ -97,7 +110,7 @@ circuitropy doctor
 
 Checks: Python version and platform, CPU SIMD capabilities, temp-directory
 permissions, the `eo_do_rs` and `circuit_sim` Rust binaries, the selected
-EO/DO backend, optional tools (ABC, Yosys, aigverse, matplotlib), and a
+EO/DO backend, the video card the simulator would use, optional tools (ABC, Yosys, aigverse, matplotlib), and a
 minimal end-to-end circuit run (parse → validate → entropy). Exits non-zero
 when a required component is broken, which makes it useful in CI and bug
 reports.

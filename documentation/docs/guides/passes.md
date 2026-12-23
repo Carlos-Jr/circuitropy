@@ -27,7 +27,8 @@ rows = report.rows()          # list of dicts, ready for pandas/CSV
 ```
 
 `compute_entropy=False` (the default) keeps runs cheap; enable it to record
-the entropy trajectory (each measurement launches the Rust simulator).
+the entropy trajectory (each measurement runs the Rust simulator, on the video
+card when that is faster; set `gpu` to `True` or `False` to decide yourself).
 
 ## Writing your own pass
 
@@ -67,6 +68,7 @@ seed: 42
 compute_entropy: true
 entropy_chunks: 4
 parallel_chunks: 2
+gpu: null            # true: always the video card, false: never
 ```
 
 ```python

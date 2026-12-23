@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+# 77 is the first setuptools that reads the SPDX `license` string.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +9,8 @@ dynamic = ["version"]
 description = "Library for parsing combinational Verilog netlists and generating Circuitropy overviews"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
   { name = "Carlos D.S. Junior (https://github.com/Carlos-Jr)" }
 ]
@@ -19,7 +21,8 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
-  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Operating System :: OS Independent",
   "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
   "Typing :: Typed",
@@ -41,7 +44,6 @@ viz = [
 test = [
   "pytest>=8.3",
   "pytest-cov",
-  "hypothesis",
 ]
 docs = [
   "mkdocs-material>=9.5",
@@ -58,19 +60,25 @@ dev = [
 circuitropy = "circuitropy.cli:main"
 
 [tool.setuptools]
-include-package-data = true
+# Only what is listed in package-data goes into the wheel. The Rust sources are
+# of no use in an installation and travel in the sdist (see MANIFEST.in).
+include-package-data = false
 
 [tool.setuptools.dynamic]
 version = { attr = "circuitropy.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["circuitropy*"]
+namespaces = false
 
 [tool.setuptools.package-data]
-circuitropy = ["py.typed"]
+# bin/ holds the compiled binaries, filled only for the Linux wheels
+# (scripts/build_linux_wheel.sh).
+circuitropy = ["py.typed", "bin/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-q"
 
 [tool.ruff]
@@ -99,9 +107,9 @@ ignore = [
 "tests/*" = ["B011"]
 
 [tool.mypy]
-# python_version deliberately unset: mypy segue a versão do interpretador do
-# job, evitando rejeitar stubs de dependências que usam sintaxe mais nova
-# (ex.: numpy >= 2.5 usa `type` statements do PEP 695, exclusivos do 3.12+).
+# python_version is deliberately unset: mypy follows the interpreter of the job,
+# so it does not reject dependency stubs written in newer syntax (numpy >= 2.5
+# uses the `type` statements of PEP 695, exclusive to 3.12+).
 packages = ["circuitropy"]
 warn_redundant_casts = true
 no_implicit_optional = true

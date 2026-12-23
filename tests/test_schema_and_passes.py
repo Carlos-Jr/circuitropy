@@ -92,6 +92,34 @@ def test_validation_reports_broken_references() -> None:
         circuit.validate_schema()
 
 
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"suport": [0]}, "suport does not contain [1]"),
+        ({"suport": [0, 1, 1]}, "suport contains duplicated IDs"),
+        ({"suport": None}, "suport must be a list"),
+        ({"fanout": [{"input": [], "invert": [], "op": "&"}]}, "at least one input"),
+        ({"fanout": [{"input": [0, 1], "invert": [0, 0], "op": "-"}]}, "exactly one input"),
+        ({"fanout": [{"input": [0, 1], "invert": [0, 0], "op": "M"}]}, "odd number"),
+        ({"fanout": [{"input": [0, 1], "invert": [0, 2], "op": "&"}]}, "must be 0 or 1"),
+    ],
+)
+def test_validation_catches_what_the_simulator_rejects(change: dict, message: str) -> None:
+    node = {
+        "id": 2,
+        "fanin": [[0, 0], [1, 0]],
+        "fanout": [{"input": [0, 1], "invert": [0, 0], "op": "&"}],
+        "level": 1,
+        "suport": [0, 1],
+    }
+    document = {"file_name": "t", "pis": [0, 1], "pos": [2], "nodes": [node]}
+    assert schema.collect_errors(document) == []
+
+    node.update(change)
+    errors = schema.collect_errors(document)
+    assert any(message in error for error in errors), errors
+
+
 def test_pipeline_runs_registered_passes() -> None:
     circuit = Circuitropy(HALF_ADDER)
     pipeline = Pipeline(["eo", "validate_schema"])
@@ -110,10 +138,12 @@ def test_pipeline_from_config_with_options() -> None:
         "seed": 7,
         "compute_entropy": False,
         "entropy_chunks": 4,
+        "gpu": False,
     }
     pipeline, context = Pipeline.from_config(config)
     assert context.seed == 7
     assert context.entropy_chunks == 4
+    assert context.gpu is False
     assert [p.name for p in pipeline.passes] == ["depth_oriented"]
 
 
