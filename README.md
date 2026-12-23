@@ -93,7 +93,7 @@ repository, [circuitropy-benchmarks](https://github.com/Carlos-Jr/circuitropy-be
 
 ```bash
 git clone https://github.com/Carlos-Jr/circuitropy-benchmarks.git
-circuitropy batch circuitropy-benchmarks/EDGE -o results.csv
+circuitropy batch circuitropy-benchmarks/EPFL -o results.csv
 ```
 
 ## Manual installation
