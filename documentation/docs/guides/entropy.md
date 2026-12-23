@@ -32,7 +32,7 @@ of the anchor would add a spurious bit per constant output.
 from circuitropy import Circuitropy
 
 tb = Circuitropy("tests/fixtures/half_adder.v")
-energy = tb.update_entropy(chunks=2, parallel_chunks=2)
+energy = tb.update_entropy()
 
 print(energy)
 print(tb.entropy)
@@ -55,10 +55,11 @@ partials automatically.
 from circuitropy import Circuitropy
 
 tb = Circuitropy("tests/fixtures/half_adder.v")
-tb.update_entropy(chunks=8, save_entropy=True)
+tb.update_entropy(chunks=2, save_entropy=True)
 
-gate_energy = tb.energy_in(42)
-details = tb.energy_in(42, detailed=True)
+gate_id = tb.node[0]["id"]
+gate_energy = tb.energy_in(gate_id)
+details = tb.energy_in(gate_id, detailed=True)
 ```
 
 Call `update_entropy(chunks=N, save_entropy=True)` first. Without saved partials,
@@ -144,95 +145,82 @@ The method accepts these parameters:
 
 | Parameter | Description |
 |---|---|
-| `chunks` | Total number of chunks the circuit is divided into. |
-| `parallel_chunks` | Number of chunks executed simultaneously. Defaults to `2`. |
+| `gpu` | `None` (default): the video card when it is faster, else the CPU. `True`: always the video card. `False`: always the CPU. |
+| `chunks` | Number of chunks when the run is split into processes (see below). Defaults to `2`. |
+| `parallel_chunks` | Number of those chunks executed simultaneously. Defaults to `2`. |
 | `save_entropy` | Keep binary chunk partials so `energy_in(gate_id)` can query local entropy later. Defaults to `False`. |
 | `entropy_dir` | Optional directory where saved partials are written when `save_entropy=True`. |
-| `gpu` | Run the sweep on the video card instead of the CPU. Defaults to `False`. |
 
-| Call | Mode |
-|---|---|
-| `update_entropy()` | Chunk mode with `chunks=2` and `parallel_chunks=2`. |
-| `update_entropy(chunks=N)` | Chunk mode with `N` chunks and `parallel_chunks=2`. |
-| `update_entropy(chunks=N, parallel_chunks=P)` | Chunk mode with `N` chunks and `P` simultaneous chunks. |
-| `update_entropy(chunks=None)` | Full mode when the largest gate support has up to 25 PIs. |
-| `update_entropy(gpu=True)` | GPU mode: the whole truth table on the video card. |
+By default the simulation runs on a persistent `circuit_sim serve` process,
+which estimates the cost of each strategy for the circuit and picks the fastest:
 
-Chunks are dispatched in successive batches of `parallel_chunks` until all
-chunks have been processed. Chunk results are merged automatically. Temporary
-binary files are created and deleted in a system temp directory unless
+| Strategy | What it does | Wins when |
+|---|---|---|
+| `full` | Simulates each gate over its own support, on the CPU. | Gates depend on a few of many inputs. |
+| `chunk` | Sweeps the whole truth table on the CPU. | The table is small, or there is no video card. |
+| `gpu` | Sweeps the whole truth table on the video card. | The table is large. |
+
+The counts behind the entropy are exact integers, so the result is **identical
+bit for bit** whichever one runs.
+
+## Running on the video card
+
+The GPU backend goes through [wgpu](https://wgpu.rs) — so Vulkan, Metal, DX12 or
+GL, on AMD, NVIDIA, Intel and Apple, with no vendor SDK to install. The adapter
+and its free memory are detected automatically, preferring a discrete GPU.
+
+```python
+tb.update_entropy()            # the video card whenever it is faster
+tb.update_entropy(gpu=True)    # always the video card; raises if it cannot run
+tb.update_entropy(gpu=False)   # never the video card
+```
+
+`gate_energies()`, `entropy_by_level()`, `plot_entropy_by_level()`,
+`abc_trajectory()` and `OptimizationContext` take the same `gpu` argument, and
+the CLI has `--gpu` and `--no-gpu`.
+
+Opening the device costs roughly 65 ms, once per process: the server keeps it
+open for the following calls. On an AMD Radeon RX 9060 XT and a 16-thread
+Ryzen 7 5700G:
+
+| Circuit | Vectors | CPU | GPU | GPU, already open |
+|---|---:|---:|---:|---:|
+| `sin.v` (24 PIs, 5416 gates) | 2²⁴ | 293 ms | 144 ms | 107 ms |
+| synthetic (30 PIs, 6000 gates) | 2²⁶ | 1303 ms | 508 ms | — |
+
+!!! note
+    Without a usable card, or for a circuit past the backend's limits (64 PIs,
+    16 signals read by one gate), the default falls back to the CPU and only
+    `gpu=True` raises. Run `circuitropy doctor` to see whether a card was found,
+    and `circuit_sim devices` to list every adapter.
+
+Incremental sessions always run on the CPU: an edit touches too few gates for
+the transfer to pay off.
+
+## Splitting the run into chunks
+
+`chunks` and `parallel_chunks` matter in two cases: with `save_entropy=True`,
+which keeps one partial file per chunk, and with `CIRCUITROPY_NO_SERVER=1` in
+the environment, which runs every simulation in processes of its own instead of
+on the server.
+
+Chunks are dispatched in successive batches of `parallel_chunks` and merged
+automatically. Each one may run on the video card or on the CPU, and the partial
+files are the same either way. Temporary files are deleted unless
 `save_entropy=True`.
 
-!!! note
-    Without `save_entropy`, the simulation runs on a persistent
-    `circuit_sim serve` process — no process spawn and no temporary files,
-    with identical results; `chunks`/`parallel_chunks` then only select full
-    vs chunk mode. Set `CIRCUITROPY_NO_SERVER=1` to force the legacy
-    subprocess path.
-
-To control chunking explicitly:
-
 ```python
-entropy = tb.update_entropy(chunks=64, parallel_chunks=8)
+tb.update_entropy(chunks=4, parallel_chunks=2, save_entropy=True)
 ```
 
-To maximize throughput when enough CPU cores are available:
-
-```python
-entropy = tb.update_entropy(chunks=128, parallel_chunks=128)
-```
-
-To force full mode on circuits with manageable support:
-
-```python
-entropy = tb.update_entropy(chunks=None)
-```
-
-## GPU mode
-
-`gpu=True` runs the same whole-table sweep on the video card, through
-[wgpu](https://wgpu.rs) — so Vulkan, Metal, DX12 or GL, on AMD, NVIDIA, Intel
-and Apple, with no vendor SDK to install. The adapter and its free memory are
-detected automatically; the simulator picks the discrete GPU when there is one
-and sizes its work to the memory the device reports.
-
-```python
-entropy = tb.update_entropy(gpu=True)
-```
-
-The counts behind the entropy are exact integers computed the same way as on
-the CPU, so the result is **identical bit for bit** — only the runtime changes.
-On an AMD Radeon RX 9060 XT against a 16-thread Ryzen 7 5700G, a 24-PI /
-5416-gate circuit goes from 2.4 s to 0.27 s (**9×**), and a 30-PI / 6000-gate
-sweep of 2²⁶ vectors from 10.2 s to 0.63 s (**16×**).
-
-!!! note
-    Opening the device costs about 100 ms, which is the whole runtime for a
-    small circuit. GPU mode only pays off from a few hundred thousand input
-    vectors up — roughly 18 PIs. Below that the CPU modes are faster.
+`chunks=None` asks for a single run. It is refused when a gate depends on more
+than 25 inputs, because the sweep may take long enough to deserve a deliberate
+choice: pass a number of chunks, or `gpu=True`.
 
 !!! warning
-    `gpu=True` raises if no GPU adapter is available, rather than falling back
-    silently, and cannot be combined with `save_entropy=True` (the per-gate
-    partial files come from the CPU chunk path). Run
-    `circuit_sim devices` to see which adapters the build can reach.
-
-## When to use chunks
-
-| Number of PIs | Full table size | Recommendation |
-|---|---:|---|
-| Up to 20 | Up to 1 M rows | `chunks=2` by default; `chunks=None` keeps full mode viable. |
-| 21 to 25 | 2 M to 33 M rows | `chunks=2` is usually fine; full mode can still be used explicitly. |
-| 26 to 35 | 64 M to 34 G rows | Use chunk mode with roughly 32 to 1024 chunks, or `gpu=True`. |
-| More than 35 | More than 34 G rows | Chunk mode is mandatory; use many chunks. |
-
-From about 18 PIs upward, `gpu=True` replaces the chunk tuning entirely on a
-machine with a video card: it sweeps the whole table in one call and needs no
-`chunks`/`parallel_chunks` at all.
-
-!!! warning
-    Chunk mode accepts at most 63 primary inputs due to the 64-bit simulator
-    limit.
+    The number of vectors doubles with every primary input. A whole-table sweep
+    accepts at most 63 of them, but past about 35 it is only practical for small
+    circuits.
 
 ## Measure entropy time
 

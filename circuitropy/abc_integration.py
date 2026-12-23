@@ -43,6 +43,16 @@ if TYPE_CHECKING:
 _ENV_BIN = "CIRCUITROPY_ABC_BIN"
 _BIN_NAMES = ("abc", "yosys-abc", "berkeley-abc")
 
+# Aliases as ABC's own abc.rc defines them. Builds such as yosys-abc come without
+# that file, so they are expanded here.
+_SCRIPT_ALIASES = {
+    "resyn": "balance; rewrite; rewrite -z; balance; rewrite -z; balance",
+    "resyn2": (
+        "balance; rewrite; refactor; balance; rewrite; rewrite -z; "
+        "balance; refactor -z; rewrite -z; balance"
+    ),
+}
+
 CircuitLike = Union["Circuitropy", str, os.PathLike]
 
 
@@ -81,6 +91,15 @@ def abc_available() -> bool:
     return True
 
 
+def _script_steps(script: str) -> list[str]:
+    """Split a script at its semicolons."""
+
+    steps = [step.strip() for step in script.split(";") if step.strip()]
+    if not steps:
+        raise ValueError("script must contain at least one ABC command")
+    return steps
+
+
 def _run_abc_commands(commands: Sequence[str], work_dir: Path) -> str:
     """Run ABC commands inside ``work_dir`` and return what it printed.
 
@@ -89,7 +108,11 @@ def _run_abc_commands(commands: Sequence[str], work_dir: Path) -> str:
     """
     binary = locate_abc()
     completed = subprocess.run(
-        [str(binary), "-c", "; ".join(commands)],
+        [
+            str(binary),
+            "-c",
+            "; ".join(_SCRIPT_ALIASES.get(command, command) for command in commands),
+        ],
         cwd=work_dir,
         capture_output=True,
         text=True,
@@ -159,15 +182,12 @@ def run_abc(circuit: CircuitLike, script: str) -> Circuitropy:
     ABC's ``write_verilog`` output, so it is always a structural netlist.
     """
 
-    script = script.strip().strip(";")
-    if not script:
-        raise ValueError("script must contain at least one ABC command")
-
+    steps = _script_steps(script)
     with tempfile.TemporaryDirectory(prefix="circuitropy_abc_") as tmp:
         work_dir = Path(tmp)
         read_command, file_name = _materialize_input(circuit, work_dir)
         _run_abc_commands(
-            [read_command, "strash", script, "write_verilog output.v"], work_dir
+            [read_command, "strash", *steps, "write_verilog output.v"], work_dir
         )
         return _load_result(work_dir / "output.v", file_name)
 
@@ -194,10 +214,7 @@ def abc_trajectory(
     reading it.
     """
 
-    steps = [step.strip() for step in script.split(";") if step.strip()]
-    if not steps:
-        raise ValueError("script must contain at least one ABC command")
-
+    steps = _script_steps(script)
     context = OptimizationContext(
         compute_entropy=compute_entropy,
         entropy_chunks=entropy_chunks,

@@ -88,7 +88,7 @@ else
 fi
 ( cd circuitropy/iron_circuit_sim && cargo build --release "${SIM_FEATURES[@]}" )
 
-log "Building eo_do_rs (parallel EO/DO transformer) in release mode"
+log "Building eo_do_rs (EO/DO transformer) in release mode"
 ( cd circuitropy/eo_do_rs && cargo build --release )
 
 SIM_BIN="circuitropy/iron_circuit_sim/target/release/circuit_sim"

@@ -273,18 +273,40 @@ through the same structural validation as the JSON path (section 3.1).
 ## 4. Simulation modes
 
 The number of vectors to enumerate is `2^n_pis`, which quickly becomes the
-whole problem. The simulator has three strategies, plus an automatic chooser.
+whole problem. The simulator has three strategies — `full`, `chunk` and `gpu` —
+plus an automatic chooser.
 
 ### 4.1 `--mode auto` (default)
 
-- If the largest local support in the circuit is ≤ 25, run `full`.
-- Otherwise refuse and ask for an explicit choice.
-- If `--start`/`--count` are given, switch to `chunk`.
+Auto estimates what each strategy would cost on this circuit and runs the
+cheapest:
+
+- `full` visits `2^support` vectors per gate, so it wins on circuits whose gates
+  each depend on a few of many PIs. It is considered up to a support of 25.
+- `chunk` and `gpu` visit every vector for every gate. The GPU is several times
+  faster per vector but has to be opened first, so it takes over once the sweep
+  is long enough to pay for that — for a circuit of about 5000 gates, somewhere
+  around 2²² vectors.
+
+With `--start`/`--count` only the two sweeps compete. Auto never fails because
+of the GPU: with no adapter, a circuit past the GPU's limits, or an error in the
+middle of the run, the CPU does the work. It never picks a software adapter.
+
+From the command line, a circuit with a support above 25 runs on the GPU when
+there is one and the table has at most 2³⁴ vectors; otherwise auto refuses and
+asks for an explicit mode, since the run could take hours.
+
+`--mode cpu` is the same chooser without the GPU.
 
 ```bash
-cargo run --release -- circuit.json                 # auto
-cargo run --release -- circuit.json --count 64      # auto → chunk
+cargo run --release -- circuit.json                 # whichever is fastest
+cargo run --release -- circuit.json --mode cpu      # full or chunk
+cargo run --release -- circuit.json --count 64      # a slice: chunk or gpu
 ```
+
+The choice changes neither the entropies nor the report: when a sweep stands in
+for `full`, its counts are scaled down to each gate's local table, which is
+exact because every local pattern repeats `2^(n_pis-k)` times.
 
 ### 4.2 `--mode full` — local truth tables
 
@@ -304,8 +326,8 @@ truth table has `2^k` entries, regardless of how many PIs the circuit has.
   global table, so the frequencies — and therefore the entropies — are
   identical to a global enumeration.
 
-Cost is driven by the **largest support**, not by the PI count, which is why
-the auto threshold looks at `max support ≤ 25`.
+Cost is driven by the **supports**, not by the PI count, which is why auto adds
+up `2^support` over the gates before choosing this mode.
 
 ```bash
 # force full simulation even past the auto threshold
@@ -322,9 +344,10 @@ Chunk mode simulates an explicit range `[start, start + count)` of the global
 truth table. It exists for large circuits and for distributed execution.
 
 The range is processed as **vertical blocks**: it is split into blocks of
-`--block-size` vectors (default `2^20`, auto-shrunk for small runs so every
-core gets work) and each rayon thread simulates the *entire circuit* over one
-block at a time:
+`--block-size` vectors and each rayon thread simulates the *entire circuit* over
+one block at a time. By default a block is sized so that the circuit's live
+signals take about 1 MiB per thread, between `2^14` and `2^20` vectors, and
+smaller for short runs so every core gets work:
 
 - signals occupy `ceil(block/64)` 64-bit words and stay hot in cache across
   topological levels;
@@ -411,21 +434,23 @@ Two environment variables override the automatic choices:
 - `CIRCUIT_SIM_GPU_TILE=<vectors>` caps how many vectors live on the device at
   once, for a card shared with a desktop session.
 
-**When it is worth it.** The GPU pays a fixed ~100 ms to open the device and
-compile the kernel, and it wins by a wide margin once there is real work.
+**When it is worth it.** The GPU pays a fixed cost of roughly 65 ms to open the
+device and compile the kernel, and wins once there is real work. `auto` makes
+this decision by itself; `--mode gpu` forces the GPU and fails if it cannot run.
 Measured on an AMD Radeon RX 9060 XT against an AMD Ryzen 7 5700G (16 threads),
 with `scripts/bench_gpu.py`:
 
 | circuit | vectors | CPU `chunk` | GPU total | GPU kernel | speedup |
 |---|---|---|---|---|---|
-| `sin.v` — 24 PIs, 5416 gates | 2²⁴ = 16.7 M | 2401 ms | 268 ms | 162 ms | **9.0×** |
-| synthetic — 30 PIs, 6000 gates | 2²⁶ = 67.1 M | 10206 ms | 631 ms | 514 ms | **16.2×** |
-| `sin.v` — 24 PIs, 5416 gates | 2¹⁶ = 65 k | 40 ms | 103 ms | 12 ms | 0.39× |
+| synthetic — 30 PIs, 6000 gates | 2²⁶ = 67.1 M | 1303 ms | 508 ms | 445 ms | **2.6×** |
+| `sin.v` — 24 PIs, 5416 gates | 2²⁴ = 16.7 M | 293 ms | 144 ms | 80 ms | **2.0×** |
+| `sin.v` — 24 PIs, 5416 gates | 2²² = 4.2 M | 80 ms | 94 ms | 21 ms | 0.85× |
+| `sin.v` — 24 PIs, 5416 gates | 2¹⁶ = 65 k | 23 ms | 76 ms | 11 ms | 0.30× |
 
-The crossover is a few hundred thousand vectors — around 18 PIs. Below that the
-device-open cost dominates and the CPU backends are the better choice; the
-state-count reports are byte-identical either way, which is what
-`scripts/bench_gpu.py` verifies on every run.
+The fixed cost is paid once per process, so a server (section 7) that already
+has the device open benefits from much shorter sweeps: `sin.v` takes about
+107 ms per request there. The state-count reports are byte-identical either way,
+which is what `scripts/bench_gpu.py` verifies on every run.
 
 ```bash
 scripts/bench_gpu.py circuit.json --repeat 3 --modes gpu,chunk,full
@@ -434,7 +459,7 @@ scripts/bench_gpu.py circuit.json --repeat 3 --modes gpu,chunk,full
 Restrictions: up to 64 PIs, at most 16 signals in one gate's joint input
 (2¹⁶ histogram bins), and at most 255 literals in one fanout output. Past any
 of those the run stops with a message naming the node instead of degrading
-silently — chunk mode handles the circuit at CPU speed. `--block-size` is a CPU
+silently — `auto` and chunk mode handle the circuit on the CPU. `--block-size` is a CPU
 knob and is rejected here: the GPU sizes its own tiles.
 
 ## 5. The bit-parallel kernel
@@ -487,11 +512,15 @@ the ratio is 64×.
 
 ### 5.3 Counting joint input patterns (`compute_joint_counts`)
 
-The joint histogram of `n` fanin signals is counted with a mask-refinement
-tree: start from the word mask and split it by one signal at a time
+For up to 4 signals, the joint histogram comes from the popcounts of the ANDs of
+every subset of them, turned into pattern counts by inclusion–exclusion. That
+needs no complement and vectorizes well, so the loop has an AVX2 build chosen at
+run time when the CPU supports it.
+
+Wider joints use a mask-refinement tree: start from the word mask and split it by one signal at a time
 (`m & ~s`, `m & s`), so each word costs about `2^(n+1)` ANDs instead of
-`n · 2^n`; the leaves are popcounted into the `2^n` histogram slots. For node
-2 of the half adder (`signals = a, b`, mask `1111`):
+`n · 2^n`; the leaves are popcounted into the `2^n` histogram slots. On node 2
+of the half adder (`signals = a, b`, mask `1111`) the tree looks like this:
 
 ```text
 split by a:  0101 (a=0)               1010 (a=1)
@@ -514,8 +543,10 @@ reduce. For node 2: `input_joint = [1,1,1,1]`, AND maps patterns
 
 ### 5.5 Memory management
 
-Signals are reference-counted and released as soon as the last consumer has
-been simulated, reducing peak memory in both modes.
+A signal is released as soon as its last consumer has been simulated. The order
+is worked out once (`sim/schedule.rs`) and assigns every signal a reusable
+*slot*, so the sweeps allocate their buffers up front and need only as many
+slots as the circuit has signals alive at the same time.
 
 ### 5.6 The same kernel on the GPU
 
@@ -525,12 +556,12 @@ interact**. Word `w` of a signal depends only on word `w` of its fanins. The
 topological order therefore imposes no ordering *between* words — only inside
 one.
 
-So a GPU invocation owns one word and runs the entire circuit for it, start to
+So a GPU invocation owns one block of words and runs the entire circuit for it, start to
 finish, with no barrier between gates and no communication with any other
 invocation. Where the CPU has a few dozen threads each holding a block, the GPU
-has tens of thousands of invocations each holding a word. WGSL has no 64-bit
-integer in its core feature set, so GPU words are 32 vectors wide instead of 64;
-the arithmetic is otherwise identical, down to the majority adder tree and the
+has tens of thousands of invocations. WGSL has no 64-bit integer in its core
+feature set, so a block is a `vec4<u32>`: 128 vectors evaluated at once. The
+arithmetic is otherwise identical, down to the majority adder tree and the
 mask-refinement histogram.
 
 Three pieces make that work:
@@ -542,14 +573,14 @@ Three pieces make that work:
   reference counting the CPU backends use, so the device buffer holds the
   circuit's peak live signal count — 394 slots for `sin.v`, not 5416.
 - **The kernel is generated per circuit.** `sim/gpu/shader.rs` emits WGSL with
-  the circuit's own constants baked in: how wide the histogram scratch has to
-  be, and whether the whole circuit's histogram bins fit workgroup shared
-  memory (accumulated locally, flushed once per workgroup) or have to go
-  straight to global memory.
-- **Tiles are sized from the reported memory.** The range is cut into tiles
-  whose signal storage fits the device budget, dispatched one after another
-  into the same buffers. Device histograms are `u32`; they are drained into the
-  host's `u64` accumulators before a bin could ever wrap.
+  the circuit's own constants baked in, such as how wide the histogram scratch
+  has to be. Histogram bins are atomics in global memory.
+- **Tiles are kept small.** The range is cut into tiles of 2²² vectors, or fewer
+  if the device memory does not allow that much, dispatched one after another
+  into the same buffers. Larger tiles are slower: their signals stop fitting the
+  card's cache. Device histograms are `u32`; they are drained into the host's
+  `u64` accumulators before a bin could ever wrap, and each gate's histogram is
+  checked to add up to the number of vectors simulated.
 
 The output joints are *not* computed on the GPU. As in chunk mode they are the
 pushforward of the merged input histogram (section 5.4), computed once on the
@@ -567,9 +598,10 @@ unaligned ranges, partial last words, multi-tile sweeps and PI indices past the
 ## 6. Command-line interface
 
 ```bash
-circuit_sim <input.json|.aig|.aag> [-o states.txt] [--no-report] [--mode auto|full|chunk|gpu] \
-  [--start <u64>] [--count <u64>] [--block-size <u64>] [--binary <partial.bin>]
-circuit_sim merge <p1.bin> [p2.bin ...] [-o merged.txt]
+circuit_sim <input.json|.aig|.aag> [-o states.txt] [--no-report] [--json] \
+  [--mode auto|cpu|full|chunk|gpu] [--start <u64>] [--count <u64>] \
+  [--block-size <u64>] [--binary <partial.bin>]
+circuit_sim merge <p1.bin> [p2.bin ...] [-o merged.txt] [--json]
 circuit_sim energy <gate_id> <p1.bin> [p2.bin ...] [--json]
 circuit_sim devices
 circuit_sim serve
@@ -579,7 +611,10 @@ circuit_sim serve
 buffer limits, and exits.
 
 `--no-report` skips the state-counts file; the process still prints
-`total_circuit_entropy` on stdout. `energy` reads binary partials, merges only
+`total_circuit_entropy` on stdout. With `--json`, stdout carries
+`{"total_entropy","n_nodes","backend"}` instead, with the entropy in full
+precision; `backend` is the mode that really ran, which is how to see what
+`auto` chose. `energy` reads binary partials, merges only
 the requested gate and returns its `H(input_joint) - H(output_joint)` without
 simulating.
 
@@ -593,9 +628,10 @@ response per line (flushed after every request):
 ```text
 {"cmd":"ping"}
   → {"ok":true,"pong":true,"version":"0.1.0"}
-{"cmd":"sim","circuit":{...overview JSON...},"mode":"auto|full|chunk|gpu",
+{"cmd":"sim","circuit":{...overview JSON...},"mode":"auto|cpu|full|chunk|gpu",
  "start":u64?,"count":u64?,"block_size":u64?,"per_gate":bool?,"force_memory":bool?}
   → {"ok":true,"total_entropy":f64,"n_nodes":n,"n_pis":k,
+     "backend":"full|chunk|gpu",
      "nodes":[{"gate","n_inputs","n_outputs","total",
                "input_entropy","output_entropy","energy"}...]?}
 {"cmd":"sim","circuit_file":"/path/to/circuit.aig","mode":"full"}
@@ -610,8 +646,11 @@ response per line (flushed after every request):
   binary, so it cannot travel inside a JSONL field. Sending both is an error.
 - `nodes` is included only when `per_gate` is true; `n_inputs` is how many
   signals the node reads (section 1), which can be fewer than its fanins.
-- `"mode":"gpu"` runs section 4.4 in-process; the device is opened per request,
-  so it suits whole-circuit evaluations rather than tight edit loops.
+- The default mode is `auto`, and `backend` in the response tells what ran. The
+  GPU is opened the first time it is needed and stays open, so later requests
+  skip that cost. A server also keeps track of the time the GPU would have saved
+  so far: many medium-sized requests eventually justify opening it even though
+  none of them would alone.
 - Any error (parse, validation, memory guard, internal panic) is reported as
   `{"ok":false,"error":"..."}` without killing the server.
 - The Python wrapper (`circuitropy.iron_server.IronSimServer`,
@@ -688,8 +727,10 @@ assert!(is_aiger(&bytes));
 let (circuit, hash) = parse_aiger(&bytes)?;      // or parse_circuit_bytes(&bytes)
 ```
 
-`SimMode::Gpu` runs section 4.4 through the same entry point. For repeated
-simulations, hold the device open instead of paying for it every call:
+`SimMode::Auto` uses the GPU when it pays off, `SimMode::Cpu` never does, and
+`SimMode::Gpu` always does. `simulate_with_backend` also returns which one ran.
+All of them share one device, opened on first use. To control its lifetime
+yourself, open one:
 
 ```rust
 use circuit_sim::sim::gpu::GpuSimulator;
@@ -770,12 +811,14 @@ record schema and overlap between `[start, start + count)` ranges.
 - `io/aiger.rs` — AIGER reader, both encodings (section 3.2)
 - `stats.rs` — entropy from counts
 - `sim/shared.rs` — bit-parallel kernel and shared utilities (section 5)
+- `sim/schedule.rs` — evaluation order and signal slots of the sweeps
 - `sim/full.rs` — full simulation · `sim/chunk.rs` — chunk simulation
 - `sim/gpu/` — GPU backend: `device.rs` adapter and memory discovery ·
   `program.rs` circuit → instruction stream · `shader.rs` WGSL generation ·
   `mod.rs` tiling and dispatch
 - `incremental.rs` — incremental engine · `server.rs` — JSONL server
-- `api.rs` — library entry points
+- `api.rs` — library entry points and the automatic mode choice
+- `host_memory.rs` — available system memory
 - `io/report.rs` — text output · `io/partial_bin.rs` — binary partials
 
 ## 11. Building
@@ -805,12 +848,12 @@ build.
 
 | Situation | Use |
 |---|---|
-| Small/medium circuits (max support ≤ 25) | `auto` (runs `full`) |
+| Almost always | `auto` (the GPU when it pays off, else the best CPU mode) |
+| Leave the video card alone | `--mode cpu` |
+| Fail rather than run on the CPU | `--mode gpu` |
 | Large support but you know it fits | `--mode full` |
-| Many PIs, single machine | `--mode chunk` (block-parallel, memory bounded by `--block-size`) |
-| Many PIs and a GPU on the machine | `--mode gpu` (~9–16× faster past ~18 PIs; identical counts) |
-| Fewer than ~18 PIs | CPU modes — the GPU's ~100 ms device open dominates |
-| Many PIs, several machines | `--mode chunk --start/--count --binary` per job + `merge` |
+| More than 34 PIs, or no GPU and a support above 25 | `--mode chunk` (memory bounded by `--block-size`) or `--mode gpu` |
+| Many PIs, several machines | `--start/--count --binary` per job (any mode but `full`) + `merge` |
 | One gate's energy after the fact | `energy <gate_id> <partials...>` |
 | Repeated evaluations from a loop | `serve` (JSONL) |
 | Gate-level edits with instant feedback | incremental session (`inc_*` / `Circuitropy.incremental()`) |

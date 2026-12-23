@@ -33,6 +33,9 @@ tb.visualize_dag(
 )
 ```
 
+Connections to nodes outside the window are drawn as dotted stubs labeled with
+how many there are, and a box in the corner lists the hidden levels.
+
 ## Examples
 
 The images below are generated from `tests/fixtures/half_adder.v`.
@@ -114,5 +117,5 @@ Higher indexes reuse the same palette cyclically.
 Install the visualization dependencies if they are not already available:
 
 ```bash
-python -m pip install matplotlib networkx
+python -m pip install -e ".[viz]"
 ```

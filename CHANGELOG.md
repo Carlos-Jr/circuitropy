@@ -8,16 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The simulator runs on the video card by default whenever it is expected to be
+  faster. `circuit_sim --mode auto` estimates the cost of each strategy and falls
+  back to the CPU without a usable card; `cpu` is the same choice without the GPU.
+  In Python, `gpu=None` (the new default of `update_entropy`) means automatic,
+  `True` requires the card and `False` rules it out. `gate_energies`,
+  `entropy_by_level`, `plot_entropy_by_level`, `abc_trajectory`,
+  `OptimizationContext` and pipeline files take the same option, and the CLI has
+  `--gpu`/`--no-gpu`. It now also works with `save_entropy=True` and
+  `CIRCUITROPY_NO_SERVER=1`.
+- `circuit_sim --json` prints the total entropy in full precision and the backend
+  that ran; server responses carry the same `backend` field.
+- `circuitropy doctor` reports the video card, and the CLI reads binary AIGER
+  (`.aig`) through ABC.
 - GPU simulation backend in `iron_circuit_sim`, built on wgpu so the same code
   runs on Vulkan, Metal, DX12 and GL (AMD, NVIDIA, Intel, Apple). One GPU
-  invocation owns one 32-vector word and runs the whole circuit for it, since
+  invocation owns one 128-vector block and runs the whole circuit for it, since
   the bit-parallel kernel makes words independent. Reachable as
   `circuit_sim --mode gpu`, `{"cmd":"sim","mode":"gpu"}` on the JSONL server,
   `Circuitropy.update_entropy(gpu=True)`, and `SimMode::Gpu` /
   `GpuSimulator` from Rust. Counts are bit-identical to the CPU backends; the
   test suite asserts that on random circuits, unaligned ranges and multi-tile
-  sweeps. Measured 9× (24 PIs, 5416 gates) to 16× (30 PIs, 6000 gates, 2^26
-  vectors) against 16 CPU threads.
+  sweeps.
 - Automatic GPU discovery: `circuit_sim devices` lists reachable adapters with
   backend, driver, buffer limits and free memory (DRM sysfs, `nvidia-smi` or
   host RAM depending on the device), ranking discrete GPUs first. Overridable
@@ -46,6 +58,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   issue templates and GitHub Actions workflows for CI and PyPI releases.
 
 ### Changed
+- Faster simulation with the same counts. Whole-table sweep of `sin.v` (24 PIs,
+  5416 gates): 1.87 s to 0.29 s on 16 CPU threads, 0.25 s to 0.14 s on the GPU
+  including opening it, and about 0.11 s once the server has it open.
+- The Verilog importer computes levels and supports in one pass: `sin.v` loads in
+  0.08 s instead of 2.9 s. Levels follow the signals a gate really reads, so an
+  operand cancelled by a constant (`x & 1'b0`) no longer raises them.
+- `eo_do_rs` is up to 19× faster on large circuits, no longer depends on `rayon`,
+  and reports malformed overviews as errors instead of panicking.
+- `validate_schema()` now rejects what the simulator rejects: supports that miss an
+  input, wires and majorities with a wrong number of operands, and outputs without
+  inputs.
+- Circuits returned by `run_abc()` and `abc_trajectory()` keep the original file
+  name instead of a temporary one.
+- `visualize_dag()` writes its level notes in English.
 - Dependencies are now declared only in `pyproject.toml` via extras
   (`viz`, `test`, `docs`, `dev`); `requirements*.txt` files were removed and
   `fast_start.sh` installs the package with `pip install -e ".[extras]"`.
@@ -55,6 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   envelope keeps the bundled Rust binaries compatible with the same files).
 
 ### Fixed
+- The total entropy is added up in a fixed order, so repeated runs agree to the
+  last digit.
+- Combinational loops in a netlist are reported instead of getting level 0.
+- Bad arguments to `circuit_sim` are error messages instead of panics, and the
+  CLI reports simulator, ABC and missing-dependency errors without a traceback.
+- `analyze --json -o` no longer mixes a status line into the JSON output, and ABC
+  accepts input paths with spaces.
+- The `abc` pass works with ABC builds that do not load `abc.rc`: `resyn` and
+  `resyn2` are expanded by the library.
 - Entropy no longer gains a spurious bit per constant output. `assign po = 1'b0`
   (or `1'b1`) has no inputs, but the circuit schema has no constant op, so the
   parser lowers it to `anchor & ~anchor` over an arbitrary signal; the simulator

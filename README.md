@@ -11,9 +11,8 @@ In practice, it lets you:
 - **Parse** a Verilog netlist into a simple internal representation (`pi`,
   `po`, `node`) that you can inspect and edit directly.
 - **Measure** size, depth and Landauer-related entropy, using a bundled Rust
-  simulator for the entropy runs — on the CPU, or on the video card
-  (`update_entropy(gpu=True)`) for the same counts about 9–16× faster on large
-  circuits.
+  simulator for the entropy runs. It uses the video card whenever that is faster
+  and the CPU otherwise, with identical results.
 - **Transform** circuits with energy-oriented (EO) and depth-oriented (DO)
   passes, external ABC scripts, or your own passes chained in a pipeline.
 - **Compare** the original and optimized versions of a circuit, side by side or
@@ -63,9 +62,10 @@ Other useful CLI commands:
 ```bash
 circuitropy compare original.v optimized.v            # side-by-side metrics
 circuitropy optimize circuit.v --method eo -o out.json
-circuitropy optimize circuit.aig --backend abc --script "balance; rewrite"
+circuitropy optimize circuit.aig --backend abc --script "balance; rewrite"  # needs ABC
 circuitropy batch benchmarks/ -o results.csv          # CSV report for a directory
-circuitropy visualize circuit.v --metric energy       # render the DAG
+circuitropy visualize circuit.v                       # render the DAG
+circuitropy visualize circuit.v --metric energy       # entropy loss by level
 ```
 
 See the [CLI documentation](documentation/docs/cli/cli.md) for all options.
@@ -110,7 +110,8 @@ cd circuitropy/eo_do_rs && RUSTFLAGS="-C target-cpu=native" cargo build --releas
 `RUSTFLAGS="-C target-cpu=native"` enables CPU-specific optimizations and
 produces a noticeably faster binary on the machine that compiled it; omit it if
 you need a binary portable across different CPUs. `fast_start.sh` accepts the
-same trade-off via flags: `--dev`, `--docs`, `--no-native`, `--help`.
+same trade-off via `--no-native`, and also takes `--dev`, `--docs`, `--no-gpu`
+and `--help`.
 
 If the EO/DO binary is missing, `apply()` falls back to the Python reference
 implementation and emits a `RuntimeWarning`. Environment variables:
@@ -121,20 +122,31 @@ implementation and emits a `RuntimeWarning`. Environment variables:
 | `CIRCUITROPY_EODO_BACKEND=python` | Force the Python implementation. |
 | `CIRCUITROPY_EODO_BIN=/path/to/eo_do_rs` | Override the binary location. |
 
+The entropy simulator reads these:
+
+| Variable | Effect |
+|---|---|
+| `CIRCUIT_SIM_GPU_DEVICE=<name>` | Pin the video card by a part of its name. |
+| `CIRCUIT_SIM_GPU_TILE=<vectors>` | Cap the vectors held on the card at once. |
+| `CIRCUITROPY_NO_SERVER=1` | Run each simulation in its own process. |
+
 ## Inspecting entropy per gate
 
-To inspect the local entropic contribution of a gate, keep chunk partials
-during the entropy run and query them afterward:
+`gate_energies()` returns the local entropic contribution of every gate from a
+single simulation:
 
 ```python
-tb.update_entropy(chunks=8, save_entropy=True)
-gate_energy = tb.energy_in(42)
+energies = tb.gate_energies()      # {gate_id: energy}
 ```
 
 Here "energy" means the local entropy difference
-`H(input_joint) - H(output_joint)` in bits. `energy_in()` requires saved
-partials from `update_entropy(..., save_entropy=True)` and does not run a new
-simulation.
+`H(input_joint) - H(output_joint)` in bits. To query gates later without
+simulating again, keep the partial files of the run:
+
+```python
+tb.update_entropy(chunks=2, save_entropy=True)
+gate_energy = tb.energy_in(2)
+```
 
 ## Full documentation
 

@@ -50,7 +50,7 @@ Each entry in `tb.node` represents a logic gate:
 | `fanout` | Outputs produced by the node. |
 | `fanout[].input` | Local fanin indexes consumed by that output. |
 | `fanout[].invert` | Inversion flags aligned with `input`, using `0` or `1`. |
-| `fanout[].op` | Output operator: `&`, `|`, `^`, `M`, or `-`. |
+| `fanout[].op` | Output operator: `&`, `\|`, `^`, `M`, or `-`. |
 | `level` | Logic level of the node in the DAG. |
 | `suport` | PI cone that influences the node. |
 
@@ -63,7 +63,7 @@ Each entry in `tb.node` represents a logic gate:
 | Operator | Meaning |
 |---|---|
 | `&` | AND |
-| `|` | OR |
+| `\|` | OR |
 | `^` | XOR |
 | `M` | Majority |
 | `-` | WIRE/unary |

@@ -39,7 +39,7 @@ binaries):
 
 Installing the package also installs the `circuitropy` command-line tool. Run
 `circuitropy doctor` at any time to diagnose your environment (Python, Rust
-backends, optional tools such as ABC, plus a minimal end-to-end circuit run).
+backends, video card, optional tools such as ABC, plus a minimal end-to-end circuit run).
 See [Command-Line Interface](cli/cli.md).
 
 ## Build package artifacts
@@ -63,6 +63,10 @@ cd circuitropy/iron_circuit_sim
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
+This includes the GPU backend, which needs no vendor SDK: the simulator uses the
+video card when there is one and it is faster, and the CPU otherwise. Add
+`--no-default-features` to leave it out of the build.
+
 Then return to the repository root before running the examples:
 
 ```bash
@@ -72,10 +76,8 @@ cd ../..
 ## Build the Rust EO/DO transformer
 
 `apply(ENERGY_ORIENTED)` and `apply(DEPTH_ORIENTED)` call the `eo_do_rs`
-binary located at `circuitropy/eo_do_rs/target/release/eo_do_rs`. It is
-parallelized with `rayon` and reads/writes the overview JSON from disk, so the
-Python `Circuitropy` object always ends up with `file_name`, `pi`, `po`, and
-`node` refreshed from the transformed result. Build it once before running
+binary located at `circuitropy/eo_do_rs/target/release/eo_do_rs` and refresh
+`file_name`, `pi`, `po`, and `node` from its result. Build it once before running
 `apply()`:
 
 ```bash
@@ -89,7 +91,7 @@ cd ../..
 machine that compiled it. Drop the flag if you need a portable build.
 
 If the binary is missing, `apply()` falls back to the Python reference
-implementation and emits a `RuntimeWarning`. Three environment variables control
+implementation and emits a `RuntimeWarning`. Two environment variables control
 the dispatch:
 
 | Variable | Effect |

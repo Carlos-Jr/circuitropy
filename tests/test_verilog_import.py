@@ -78,7 +78,7 @@ def test_binary_aiger_is_read_through_abc(tmp_path: Path) -> None:
     )
     netlist = (tmp_path / "half_adder.aig").rename(folder / "input.aig")
 
-    circuit = run_abc(netlist, "balance")
+    circuit = run_abc(netlist, "balance; resyn2")
     assert circuit.file_name == "input.aig"
     assert (len(circuit.pi), len(circuit.po)) == (2, 2)
     args = ["optimize", str(netlist), "--backend", "abc", "--script", "balance"]
