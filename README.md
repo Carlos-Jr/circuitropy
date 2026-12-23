@@ -89,11 +89,11 @@ See the [CLI documentation](https://github.com/Carlos-Jr/circuitropy/blob/main/d
 
 The repository only ships the minimal fixtures used by the tests; the full
 benchmark collections (EDGE, EPFL, BCGEN adders) are kept in a dedicated
-repository, [verilog-benchmarks](https://github.com/Carlos-Jr/verilog-benchmarks):
+repository, [circuitropy-benchmarks](https://github.com/Carlos-Jr/circuitropy-benchmarks):
 
 ```bash
-git clone https://github.com/Carlos-Jr/verilog-benchmarks.git
-circuitropy batch verilog-benchmarks/EDGE -o results.csv
+git clone https://github.com/Carlos-Jr/circuitropy-benchmarks.git
+circuitropy batch circuitropy-benchmarks/EDGE -o results.csv
 ```
 
 ## Manual installation
