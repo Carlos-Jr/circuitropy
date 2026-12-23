@@ -188,7 +188,7 @@ const FULL_MODE_COST: f64 = 4.0;
 /// have simulated meanwhile: opening the device, once per process, and setting
 /// up each run.
 #[cfg(feature = "gpu")]
-const GPU_OPEN_COST: f64 = 8e9;
+const GPU_OPEN_COST: f64 = 6e9;
 #[cfg(feature = "gpu")]
 const GPU_RUN_COST: f64 = 5e8;
 
@@ -235,6 +235,18 @@ fn run_cheapest(circuit: &Circuit, opts: &SimOptions) -> Result<Simulation, Stri
         rescale_to_support(circuit, &mut simulation.results);
     }
     Ok(simulation)
+}
+
+/// Run `work`, typically reading the circuit, opening the video card meanwhile
+/// when `mode` needs it for certain. `auto` has to see the circuit first.
+pub(crate) fn open_gpu_during<T>(mode: SimMode, work: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "gpu")]
+    if mode == SimMode::Gpu {
+        return crate::sim::gpu::open_during(work);
+    }
+    #[cfg(not(feature = "gpu"))]
+    let _ = mode;
+    work()
 }
 
 /// Run on the GPU if it is expected to win; `None` leaves the run to the CPU.

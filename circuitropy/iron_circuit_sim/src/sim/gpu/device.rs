@@ -3,6 +3,8 @@
 //! Saidas: `GpuContext` com device/queue prontos e `GpuInfo` descrevendo a placa escolhida.
 
 use std::fmt;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::BYTES_PER_BLOCK;
 use crate::host_memory;
@@ -139,7 +141,118 @@ fn describe(adapter: &wgpu::Adapter) -> GpuInfo {
 const BACKEND_GROUPS: [wgpu::Backends; 2] =
     [wgpu::Backends::PRIMARY, wgpu::Backends::SECONDARY];
 
-fn adapters(backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
+/// Tells the Vulkan loader which driver manifests to load, as comma-separated
+/// globs on their file names. Loaders too old to know it ignore it.
+const LOADER_SELECT_ENV: &str = "VK_LOADER_DRIVERS_SELECT";
+
+/// Loader variables that already choose the drivers. When the user set any of
+/// them their choice stands and nothing is filtered here.
+const LOADER_USER_ENVS: [&str; 5] = [
+    LOADER_SELECT_ENV,
+    "VK_LOADER_DRIVERS_DISABLE",
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+    "VK_ADD_DRIVER_FILES",
+];
+
+/// Held while an instance is created, so that no thread sees the loader filter
+/// another one set for itself.
+static INSTANCE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_instance() -> MutexGuard<'static, ()> {
+    INSTANCE_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Manifest globs for the drivers of the cards in this machine. The loader
+/// otherwise loads the driver of every vendor installed, which is a good part
+/// of the cost of opening the GPU. `None` when unsure, so nothing is hidden.
+fn driver_filter() -> Option<String> {
+    {
+        let _lock = lock_instance();
+        if LOADER_USER_ENVS
+            .iter()
+            .any(|v| std::env::var_os(v).is_some())
+        {
+            return None;
+        }
+    }
+    let drivers = present_drivers()?;
+    globs_for(drivers.iter().map(String::as_str))
+}
+
+/// Kernel driver of every display device, or `None` if any cannot be told.
+///
+/// Both views are needed: a headless NVIDIA card has no DRM node unless
+/// nvidia-drm is loaded, and a GPU that is not on PCI only shows up in DRM.
+fn present_drivers() -> Option<Vec<String>> {
+    let mut drivers = Vec::new();
+    for entry in std::fs::read_dir("/sys/bus/pci/devices").ok()? {
+        let device = entry.ok()?.path();
+        let class = std::fs::read_to_string(device.join("class")).ok()?;
+        if class.starts_with("0x03") {
+            drivers.push(driver_name(&device)?);
+        }
+    }
+    for entry in std::fs::read_dir("/sys/class/drm").ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if is_card_node(&name.to_string_lossy()) {
+            drivers.push(driver_name(&entry.path().join("device"))?);
+        }
+    }
+    Some(drivers)
+}
+
+fn driver_name(device: &Path) -> Option<String> {
+    let link = std::fs::read_link(device.join("driver")).ok()?;
+    Some(link.file_name()?.to_str()?.to_string())
+}
+
+/// `card0` is a card; `card0-DP-1` is one of its connectors.
+fn is_card_node(name: &str) -> bool {
+    name.starts_with("card") && !name.contains('-')
+}
+
+/// Manifest globs covering these kernel drivers. `None` when there are none or
+/// any of them is not known.
+fn globs_for<'a>(drivers: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut globs: Vec<&str> = Vec::new();
+    for driver in drivers {
+        let glob = match driver {
+            // Mesa RADV, AMDVLK and AMDGPU-PRO.
+            "amdgpu" => "radeon*,amd*",
+            "i915" | "xe" => "intel*",
+            "nvidia" => "nvidia*",
+            "nouveau" => "nouveau*",
+            _ => return None,
+        };
+        if !globs.contains(&glob) {
+            globs.push(glob);
+        }
+    }
+    (!globs.is_empty()).then(|| globs.join(","))
+}
+
+/// The loader filter, in the environment for as long as this value lives.
+struct DriverFilter;
+
+impl DriverFilter {
+    fn set(globs: &str) -> Self {
+        std::env::set_var(LOADER_SELECT_ENV, globs);
+        Self
+    }
+}
+
+impl Drop for DriverFilter {
+    fn drop(&mut self) {
+        std::env::remove_var(LOADER_SELECT_ENV);
+    }
+}
+
+fn adapters(backends: wgpu::Backends, filter: Option<&str>) -> Vec<wgpu::Adapter> {
+    // Declared in this order so the filter is removed before the lock is freed.
+    let _lock = lock_instance();
+    let _filter = filter.map(DriverFilter::set);
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends &= backends;
     let instance = wgpu::Instance::new(descriptor);
@@ -148,9 +261,31 @@ fn adapters(backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
 
 /// Every adapter wgpu can reach, best candidate first.
 pub fn enumerate() -> Vec<GpuInfo> {
-    let mut found: Vec<GpuInfo> = adapters(wgpu::Backends::all()).iter().map(describe).collect();
+    let mut found: Vec<GpuInfo> = adapters(wgpu::Backends::all(), None)
+        .iter()
+        .map(describe)
+        .collect();
     found.sort_by_key(GpuInfo::rank);
     found
+}
+
+/// The best adapter of `backends` whose name contains `needle`. The names of
+/// the others are added to `rejected`.
+fn best_adapter(
+    backends: wgpu::Backends,
+    filter: Option<&str>,
+    needle: Option<&str>,
+    rejected: &mut Vec<String>,
+) -> Option<(GpuInfo, wgpu::Adapter)> {
+    let mut candidates: Vec<(GpuInfo, wgpu::Adapter)> = Vec::new();
+    for adapter in adapters(backends, filter) {
+        let info = describe(&adapter);
+        match needle {
+            Some(needle) if !info.name.to_lowercase().contains(needle) => rejected.push(info.name),
+            _ => candidates.push((info, adapter)),
+        }
+    }
+    candidates.into_iter().min_by_key(|(info, _)| info.rank())
 }
 
 /// The best adapter available, or the best one whose name contains
@@ -160,20 +295,25 @@ fn select_adapter() -> Result<(GpuInfo, wgpu::Adapter), String> {
     let wanted = std::env::var(DEVICE_ENV).ok().filter(|s| !s.is_empty());
     let needle = wanted.as_ref().map(|name| name.to_lowercase());
 
+    // First with only the drivers of the cards present, which opens sooner.
+    // A hardware match found this way is taken as is; anything else is left to
+    // the unfiltered search.
+    if let Some(filter) = driver_filter() {
+        let found = best_adapter(
+            wgpu::Backends::PRIMARY,
+            Some(&filter),
+            needle.as_deref(),
+            &mut Vec::new(),
+        );
+        if let Some(best) = found.filter(|(info, _)| info.is_hardware()) {
+            return Ok(best);
+        }
+    }
+
     let mut rejected: Vec<String> = Vec::new();
     let mut software = None;
     for backends in BACKEND_GROUPS {
-        let mut candidates: Vec<(GpuInfo, wgpu::Adapter)> = Vec::new();
-        for adapter in adapters(backends) {
-            let info = describe(&adapter);
-            match &needle {
-                Some(needle) if !info.name.to_lowercase().contains(needle) => {
-                    rejected.push(info.name)
-                }
-                _ => candidates.push((info, adapter)),
-            }
-        }
-        if let Some(best) = candidates.into_iter().min_by_key(|(info, _)| info.rank()) {
+        if let Some(best) = best_adapter(backends, None, needle.as_deref(), &mut rejected) {
             if best.0.is_hardware() {
                 return Ok(best);
             }
@@ -258,8 +398,8 @@ fn probe_drm_vram(vendor: u32, device: u32) -> Option<(u64, u64)> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // Only the card nodes carry a `device` link; skip connectors (card0-DP-1).
-        if !name.starts_with("card") || name.contains('-') {
+        // Only the card nodes carry a `device` link.
+        if !is_card_node(&name) {
             continue;
         }
         let dev_dir = entry.path().join("device");
@@ -303,4 +443,26 @@ fn probe_nvidia_smi() -> Option<(u64, u64)> {
     let total: u64 = total.trim().parse::<u64>().ok()? * 1024 * 1024;
     let used: u64 = used.trim().parse::<u64>().ok()? * 1024 * 1024;
     Some((total, total.saturating_sub(used)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::globs_for;
+
+    #[test]
+    fn driver_globs_cover_every_card_present() {
+        assert_eq!(globs_for(["amdgpu"]).as_deref(), Some("radeon*,amd*"));
+        assert_eq!(
+            globs_for(["amdgpu", "nvidia"]).as_deref(),
+            Some("radeon*,amd*,nvidia*")
+        );
+        assert_eq!(globs_for(["i915", "xe", "i915"]).as_deref(), Some("intel*"));
+        assert_eq!(globs_for(["nouveau"]).as_deref(), Some("nouveau*"));
+    }
+
+    #[test]
+    fn nothing_is_filtered_when_unsure() {
+        assert_eq!(globs_for(["amdgpu", "vfio-pci"]), None);
+        assert_eq!(globs_for([]), None);
+    }
 }

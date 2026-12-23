@@ -5,7 +5,8 @@
 use std::time::Instant;
 
 use crate::api::{
-    max_support_len, simulate_with_backend, Backend, SimMode, SimOptions, AUTO_FULL_MAX_SUPPORT,
+    max_support_len, open_gpu_during, simulate_with_backend, Backend, SimMode, SimOptions,
+    AUTO_FULL_MAX_SUPPORT,
 };
 use crate::circuit::{load_circuit, Circuit};
 use crate::cli::{Command, EnergyArgs, MergeArgs, SimArgs};
@@ -54,8 +55,9 @@ fn run_sim(args: SimArgs) {
     let t0 = Instant::now();
 
     eprintln!("Loading circuit from {} ...", args.input);
-    let (circuit, circuit_hash) =
-        load_circuit(&args.input).unwrap_or_else(|e| exit_with_cli_error(&e));
+    // The error is handled outside, once the device is no longer opening.
+    let (circuit, circuit_hash) = open_gpu_during(args.mode, || load_circuit(&args.input))
+        .unwrap_or_else(|e| exit_with_cli_error(&e));
     let max_support = max_support_len(&circuit);
     eprintln!(
         "  {} PIs, {} POs, {} gates, max level {}, max support {}  (hash={:#018x})",

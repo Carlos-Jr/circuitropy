@@ -117,6 +117,28 @@ pub fn shared() -> Result<Arc<GpuSimulator>, String> {
     }
 }
 
+/// Run `work` while the [`shared`] device opens on another thread, for callers
+/// that will need the device whatever `work` yields.
+///
+/// The thread is joined before returning, so the process cannot exit in the
+/// middle of a driver load. A failure to open is left for [`shared`] to report.
+pub fn open_during<T>(work: impl FnOnce() -> T) -> T {
+    let closed = matches!(*lock_shared(), SharedDevice::Closed);
+    if !closed {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        let opening = scope.spawn(|| {
+            let _ = shared();
+        });
+        let done = work();
+        // A panic while opening resurfaces when the simulation calls `shared`,
+        // where the server catches it.
+        let _ = opening.join();
+        done
+    })
+}
+
 /// Whether [`shared`] would return without opening a device.
 pub fn is_open() -> bool {
     matches!(*lock_shared(), SharedDevice::Open(_))
@@ -633,6 +655,13 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn open_during_returns_what_the_work_yields() {
+        assert_eq!(open_during(|| 42), 42);
+        // The second call finds the device settled and spawns nothing.
+        assert_eq!(open_during(|| "again"), "again");
     }
 
     #[test]

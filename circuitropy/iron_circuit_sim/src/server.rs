@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
 
-use crate::api::{simulate_with_backend, SimMode, SimOptions};
+use crate::api::{open_gpu_during, simulate_with_backend, SimMode, SimOptions};
 use crate::circuit::{load_circuit, parse_circuit, Circuit, FanoutEntry, Op};
 use crate::incremental::IncrementalCircuit;
 use crate::stats::{entropy, local_entropy, total_entropy};
@@ -146,17 +146,21 @@ fn request_circuit(request: &Request, cmd: &str) -> Result<Circuit, String> {
 }
 
 fn handle_sim(request: &Request) -> serde_json::Value {
-    let circuit = match request_circuit(request, "sim") {
+    // Parsed first to know whether the device can open while the circuit is
+    // read; a circuit error is still reported ahead of a mode error.
+    let mode = request
+        .mode
+        .as_deref()
+        .map_or(Ok(SimMode::Auto), SimMode::parse);
+    let early_mode = *mode.as_ref().unwrap_or(&SimMode::Auto);
+
+    let circuit = match open_gpu_during(early_mode, || request_circuit(request, "sim")) {
         Ok(circuit) => circuit,
         Err(e) => return json!({"ok": false, "error": e}),
     };
-
-    let mode = match request.mode.as_deref() {
-        None => SimMode::Auto,
-        Some(raw) => match SimMode::parse(raw) {
-            Ok(m) => m,
-            Err(e) => return json!({"ok": false, "error": e}),
-        },
+    let mode = match mode {
+        Ok(mode) => mode,
+        Err(e) => return json!({"ok": false, "error": e}),
     };
     let opts = SimOptions {
         mode,
