@@ -7,8 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+Majority gates from end to end: they can be read from Verilog, and recovered from
+circuits in which a synthesis tool broke them into ANDs and ORs.
+
+### Upgrading from 0.2.0
+
+- **The energies 0.2.0 and earlier give for a majority that lists the same signal
+  more than once are too high.** Majorities of distinct signals were always
+  right.
+
 ### Added
 
+- Majority recognition: `apply(MAJORITY)`, the `majority` pass and
+  `circuitropy optimize --method majority` turn AND/OR gates back into the
+  majority and XOR gates they compute, whenever that lowers the measured energy.
+  It never changes the function nor increases energy, gates or depth. The method
+  is described in the new "Majority Recognition" guide.
 - The Verilog importer reads XOR, XNOR, majority and gates with three or more
   inputs, so what `write_verilog` exports can be read back. An `assign` is still
   one node: an expression that needs more than one gate is refused.
@@ -155,6 +171,7 @@ much faster, and circuits can be read straight from AIGER files.
   `generate_overviews.py` (replaced by `circuitropy analyze <file> -o <file>.json`).
 - Generated artifacts (PNG/CSV outputs) are no longer tracked in the repository.
 
-[Unreleased]: https://github.com/Carlos-Jr/circuitropy/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Carlos-Jr/circuitropy/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Carlos-Jr/circuitropy/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Carlos-Jr/circuitropy/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Carlos-Jr/circuitropy/releases/tag/v0.1.0

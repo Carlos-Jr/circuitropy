@@ -12,7 +12,7 @@ from .passes import (
 )
 from .schema import SCHEMA_NAME, SCHEMA_VERSION, SchemaError
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "DEPTH_ORIENTED",
