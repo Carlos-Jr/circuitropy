@@ -400,6 +400,8 @@ GPU mode enumerates exactly the same `[start, start + count)` range as chunk
 mode and produces **bit-identical counts**; only the hardware changes. It is
 built on [wgpu](https://wgpu.rs), so the same code runs on Vulkan, Metal, DX12
 and GL — AMD, NVIDIA, Intel and Apple alike — with no vendor SDK to install.
+See [Video cards and other systems](../../documentation/docs/getting-started.md#video-cards-and-other-systems)
+for the driver each system needs.
 
 ```bash
 # whole truth table on the GPU (count optional when n_pis <= 63)
@@ -427,6 +429,13 @@ host RAM for integrated parts that have no memory of their own. When nothing
 can be probed the tile size falls back to the wgpu buffer limits alone, which
 are already conservative.
 
+On Linux, only the Vulkan drivers of the cards present are loaded, because the
+loader would otherwise load one for every vendor installed. The simulator sets
+`VK_LOADER_DRIVERS_SELECT` while it looks for the adapter and searches again
+without it if no hardware adapter turns up. A card with an unfamiliar kernel
+driver, or setting a loader variable such as `VK_DRIVER_FILES` yourself, turns
+this off. `devices` always lists everything.
+
 Two environment variables override the automatic choices:
 
 - `CIRCUIT_SIM_GPU_DEVICE=<substring>` pins the adapter by name, for machines
@@ -434,22 +443,26 @@ Two environment variables override the automatic choices:
 - `CIRCUIT_SIM_GPU_TILE=<vectors>` caps how many vectors live on the device at
   once, for a card shared with a desktop session.
 
-**When it is worth it.** The GPU pays a fixed cost of roughly 65 ms to open the
-device and compile the kernel, and wins once there is real work. `auto` makes
-this decision by itself; `--mode gpu` forces the GPU and fails if it cannot run.
+**When it is worth it.** The GPU pays a fixed cost of roughly 25 ms to open the
+device, plus compiling the kernel for each circuit, and wins once there is real
+work. `auto` makes this decision by itself; `--mode gpu` forces the GPU, fails
+if it cannot run, and opens the card while it reads the circuit (`auto` has to
+read the circuit first). The GPU totals below are with `--mode gpu`.
 Measured on an AMD Radeon RX 9060 XT against an AMD Ryzen 7 5700G (16 threads),
 with `scripts/bench_gpu.py`:
 
 | circuit | vectors | CPU `chunk` | GPU total | GPU kernel | speedup |
 |---|---|---|---|---|---|
-| synthetic — 30 PIs, 6000 gates | 2²⁶ = 67.1 M | 1303 ms | 508 ms | 445 ms | **2.6×** |
-| `sin.v` — 24 PIs, 5416 gates | 2²⁴ = 16.7 M | 293 ms | 144 ms | 80 ms | **2.0×** |
-| `sin.v` — 24 PIs, 5416 gates | 2²² = 4.2 M | 80 ms | 94 ms | 21 ms | 0.85× |
-| `sin.v` — 24 PIs, 5416 gates | 2¹⁶ = 65 k | 23 ms | 76 ms | 11 ms | 0.30× |
+| synthetic — 30 PIs, 6000 gates | 2²⁶ = 67.1 M | 1303 ms | 472 ms | 443 ms | **2.8×** |
+| `sin.v` — 24 PIs, 5416 gates | 2²⁴ = 16.7 M | 266 ms | 107 ms | 80 ms | **2.5×** |
+| `sin.v` — 24 PIs, 5416 gates | 2²² = 4.2 M | 87 ms | 47 ms | 21 ms | **1.8×** |
+| `sin.v` — 24 PIs, 5416 gates | 2¹⁶ = 65 k | 23 ms | 37 ms | 11 ms | 0.62× |
 
-The fixed cost is paid once per process, so a server (section 7) that already
-has the device open benefits from much shorter sweeps: `sin.v` takes about
-107 ms per request there. The state-count reports are byte-identical either way,
+The device is opened once per process. With `--mode gpu` it opens while the
+circuit is read, so for a circuit the size of `sin.v` a first run costs nearly
+the same as a request to a server (section 7) that already has it open, about
+105 ms. Small circuits are read too quickly to hide it and still pay it on the
+first run. The state-count reports are byte-identical either way,
 which is what `scripts/bench_gpu.py` verifies on every run.
 
 ```bash

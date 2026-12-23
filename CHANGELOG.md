@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- "Video cards and other systems" in Getting Started: drivers per system and
+  card, building on Windows, checking that the card is found, and what has been
+  tested.
 - The simulator runs on the video card by default whenever it is expected to be
   faster. `circuit_sim --mode auto` estimates the cost of each strategy and falls
   back to the CPU without a usable card; `cpu` is the same choice without the GPU.
@@ -58,9 +61,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   issue templates and GitHub Actions workflows for CI and PyPI releases.
 
 ### Changed
+- Opening the video card is faster: on Linux only the Vulkan drivers of the
+  cards present are loaded, instead of one for every vendor installed (42 ms to
+  25 ms on the machine measured). Setting a loader variable such as
+  `VK_DRIVER_FILES` turns this off.
+- `--mode gpu` opens the card while it reads the circuit.
 - Faster simulation with the same counts. Whole-table sweep of `sin.v` (24 PIs,
-  5416 gates): 1.87 s to 0.29 s on 16 CPU threads, 0.25 s to 0.14 s on the GPU
-  including opening it, and about 0.11 s once the server has it open.
+  5416 gates): 1.87 s to 0.27 s on 16 CPU threads, 0.25 s to 0.11 s on the GPU
+  with `--mode gpu`, including opening it.
 - The Verilog importer computes levels and supports in one pass: `sin.v` loads in
   0.08 s instead of 2.9 s. Levels follow the signals a gate really reads, so an
   operand cancelled by a constant (`x & 1'b0`) no longer raises them.
@@ -81,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   envelope keeps the bundled Rust binaries compatible with the same files).
 
 ### Fixed
+- Windows: the Python package finds the `circuit_sim.exe` and `eo_do_rs.exe`
+  binaries and reads their output as UTF-8, and `run_parallel_chunks.py` no
+  longer needs `/tmp`.
 - The total entropy is added up in a fixed order, so repeated runs agree to the
   last digit.
 - Combinational loops in a netlist are reported instead of getting level 0.

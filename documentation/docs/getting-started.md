@@ -73,6 +73,73 @@ Then return to the repository root before running the examples:
 cd ../..
 ```
 
+## Video cards and other systems
+
+There is no per-card build: the same `cargo build --release` (or
+`./fast_start.sh`) serves AMD, NVIDIA, Intel and Apple. Compiling needs no CUDA,
+ROCm or Vulkan SDK. The driver is found when the program runs, so a binary built
+on a machine without a card works on one that has it. When moving binaries
+between machines, build without `-C target-cpu=native` (`./fast_start.sh
+--no-native`); that flag is about the CPU, not the card.
+
+### Requirements
+
+Rust 1.88 or newer to build and, at run time, the graphics driver:
+
+| System and card | What to install |
+|---|---|
+| Linux, AMD or Intel | Mesa's Vulkan driver: `mesa-vulkan-drivers` (Debian/Ubuntu, Fedora); `vulkan-radeon` or `vulkan-intel` (Arch) |
+| Linux, NVIDIA | The proprietary driver, which includes Vulkan (Arch: `nvidia-utils`), or Mesa's open driver (NVK) with nouveau, from the Mesa package (Arch: `vulkan-nouveau`) |
+| Linux, all cards | The Vulkan loader, normally pulled in by the driver: `libvulkan1` (Debian/Ubuntu), `vulkan-loader` (Fedora), `vulkan-icd-loader` (Arch) |
+| Windows | The vendor's normal driver (DX12 or Vulkan) |
+| macOS | Nothing: Metal is part of the system |
+
+### Building on Windows
+
+`fast_start.sh` is a bash script, so in PowerShell run the steps yourself, from
+the repository root:
+
+```powershell
+python -m pip install -e ".[viz]"
+
+cd circuitropy/iron_circuit_sim
+$env:RUSTFLAGS="-C target-cpu=native"
+cargo build --release
+
+cd ../eo_do_rs
+cargo build --release
+cd ../..
+```
+
+### Checking the card
+
+```bash
+circuitropy doctor
+circuitropy/iron_circuit_sim/target/release/circuit_sim devices
+```
+
+If no card shows up, install the driver above. On Linux,
+`vulkaninfo --summary` (from `vulkan-tools`) must list the card; if only
+llvmpipe is listed, the vendor driver is missing. The simulator keeps working on
+the CPU meanwhile.
+
+### Options
+
+| Need | Setting |
+|---|---|
+| Choose between several cards | `CIRCUIT_SIM_GPU_DEVICE=<part of the name>` |
+| Share a card, or use a small one | `CIRCUIT_SIM_GPU_TILE=<vectors>` caps the vectors held on it at once |
+| Build without the GPU backend | `--no-default-features`, or `./fast_start.sh --no-gpu` |
+
+### What has been tested
+
+Results are exact integers and do not depend on the card. The GPU backend has
+been run and measured on AMD (RADV, Linux). Windows, macOS (Apple silicon) and
+ARM Linux are checked to compile (`cargo check`) but have not been run by us;
+reports with the output of `circuit_sim devices` are welcome as issues. The
+automatic choice was tuned on that AMD machine: on a much slower or faster card,
+force it with `--gpu` or `--no-gpu`.
+
 ## Build the Rust EO/DO transformer
 
 `apply(ENERGY_ORIENTED)` and `apply(DEPTH_ORIENTED)` call the `eo_do_rs`

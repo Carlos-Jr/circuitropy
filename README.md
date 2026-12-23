@@ -107,6 +107,10 @@ cd circuitropy/iron_circuit_sim && RUSTFLAGS="-C target-cpu=native" cargo build 
 cd circuitropy/eo_do_rs && RUSTFLAGS="-C target-cpu=native" cargo build --release && cd ../..
 ```
 
+The same build works with a video card of any vendor: nothing to choose and no
+SDK to install, only the graphics driver at run time. See
+[Video cards and other systems](documentation/docs/getting-started.md#video-cards-and-other-systems).
+
 `RUSTFLAGS="-C target-cpu=native"` enables CPU-specific optimizations and
 produces a noticeably faster binary on the machine that compiled it; omit it if
 you need a binary portable across different CPUs. `fast_start.sh` accepts the

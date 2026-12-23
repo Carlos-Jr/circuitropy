@@ -179,14 +179,18 @@ tb.update_entropy(gpu=False)   # never the video card
 `abc_trajectory()` and `OptimizationContext` take the same `gpu` argument, and
 the CLI has `--gpu` and `--no-gpu`.
 
-Opening the device costs roughly 65 ms, once per process: the server keeps it
-open for the following calls. On an AMD Radeon RX 9060 XT and a 16-thread
+Opening the device costs roughly 25 ms, once per process: the server
+keeps it open for the following calls. On Linux only the Vulkan drivers of the
+cards present are loaded; setting a loader variable such as `VK_DRIVER_FILES`
+turns this off. With `gpu=True` (`--mode gpu`) the card opens while the circuit
+is being read, while the default has to read the circuit first. The GPU times
+below are with `gpu=True`. On an AMD Radeon RX 9060 XT and a 16-thread
 Ryzen 7 5700G:
 
 | Circuit | Vectors | CPU | GPU | GPU, already open |
 |---|---:|---:|---:|---:|
-| `sin.v` (24 PIs, 5416 gates) | 2²⁴ | 293 ms | 144 ms | 107 ms |
-| synthetic (30 PIs, 6000 gates) | 2²⁶ | 1303 ms | 508 ms | — |
+| `sin.v` (24 PIs, 5416 gates) | 2²⁴ | 266 ms | 107 ms | 105 ms |
+| synthetic (30 PIs, 6000 gates) | 2²⁶ | 1303 ms | 472 ms | — |
 
 !!! note
     Without a usable card, or for a circuit past the backend's limits (64 PIs,
