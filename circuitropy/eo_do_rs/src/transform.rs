@@ -524,6 +524,34 @@ mod tests {
     }
 
     #[test]
+    fn malformed_gates_are_errors() {
+        let broken = |change: fn(&mut Node)| {
+            let mut node = gate(10, &[0, 1], 1);
+            change(&mut node);
+            overview(&[0, 1], &[10], vec![node])
+        };
+        let cases = [
+            (broken(|n| n.fanout.clear()), "non-empty list"),
+            (broken(|n| n.fanout[0].invert.truncate(1)), "same length"),
+            (broken(|n| n.fanout[0].op = String::from("NAND")), "Unsupported node operator"),
+            (broken(|n| n.fanout[0].invert[0] = 2), "invalid invert flag: 2"),
+            (broken(|n| n.fanout[0].input[1] = 2), "invalid fanin index"),
+            (broken(|n| n.fanin[1] = [0, 1]), "invalid output index 1"),
+            (
+                overview(&[0], &[], vec![gate(5, &[0], 1), Node {
+                    fanin: vec![[5, 3]],
+                    ..gate(6, &[0], 2)
+                }]),
+                "has only 1 outputs",
+            ),
+        ];
+        for (mut circuit, expected) in cases {
+            let error = apply(&mut circuit, Policy::EnergyOriented).unwrap_err();
+            assert!(error.contains(expected), "got {:?}", error);
+        }
+    }
+
+    #[test]
     fn malformed_overviews_are_errors() {
         let cases = [
             (overview(&[0], &[10], vec![gate(10, &[7], 1)]), "unknown fanin id: 7"),

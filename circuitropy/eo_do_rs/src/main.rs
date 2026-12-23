@@ -82,3 +82,31 @@ fn main() {
         process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_or_malformed_input_is_an_error() {
+        let path = std::env::temp_dir().join(format!("eo_do_rs_{}.json", std::process::id()));
+        let args = Args {
+            input: path.to_str().unwrap().to_string(),
+            policy: Policy::EnergyOriented,
+            output: None,
+        };
+        assert!(run(&args).unwrap_err().starts_with("Cannot read"));
+
+        for text in [
+            "not json",
+            r#"{"file_name":"t","pis":[0]}"#,
+            r#"{"file_name":"t","pis":[-1],"pos":[],"nodes":[]}"#,
+            r#"{"file_name":"t","pis":[],"pos":[],"nodes":[{"id":1,"fanin":[[0]]}]}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            let error = run(&args).unwrap_err();
+            assert!(error.starts_with("Invalid JSON"), "{}: {}", text, error);
+        }
+        fs::remove_file(&path).unwrap();
+    }
+}

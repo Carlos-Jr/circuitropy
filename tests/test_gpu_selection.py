@@ -3,9 +3,10 @@
 import math
 
 import pytest
+from conftest import adapters
 
 from circuitropy import Circuitropy
-from circuitropy.iron_server import _BINARY, IronSimError, shared_server
+from circuitropy.iron_server import _BINARY, IronSimError, IronSimServer, shared_server
 from circuitropy.passes import OptimizationContext, Pipeline
 
 pytestmark = pytest.mark.skipif(
@@ -25,11 +26,17 @@ def requested_modes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     server = shared_server()
     modes: list[str] = []
     simulate = server.simulate
+    has_adapter = bool(adapters())
 
     def spy(overview, mode="auto", **kwargs):
         modes.append(mode)
-        # Machines without a video card run these tests too.
-        return simulate(overview, mode="cpu" if mode == "gpu" else mode, **kwargs)
+        if mode == "gpu" and not has_adapter:
+            # Machines without any adapter still check what is asked for.
+            return simulate(overview, mode="cpu", **kwargs)
+        response = simulate(overview, mode=mode, **kwargs)
+        if mode == "gpu":
+            assert response["backend"] == "gpu"
+        return response
 
     monkeypatch.setattr(server, "simulate", spy)
     return modes
@@ -68,23 +75,31 @@ def test_every_path_gives_the_same_entropy(
 
     assert half_adder.update_entropy(chunks=chunks) == expected
     assert half_adder.update_entropy(chunks=chunks, gpu=False) == expected
-    try:
-        on_gpu = half_adder.update_entropy(chunks=chunks, gpu=True)
-    except IronSimError:
-        pytest.skip("no usable video card")
-    assert on_gpu == expected
+
+
+@pytest.mark.parametrize("chunks", [None, 1, 3])
+@pytest.mark.parametrize("server", [True, False])
+def test_the_gpu_gives_the_same_entropy(
+    gpu_adapter: None,
+    half_adder: Circuitropy,
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: int | None,
+    server: bool,
+) -> None:
+    expected = half_adder.update_entropy(gpu=False)
+    if not server:
+        monkeypatch.setenv("CIRCUITROPY_NO_SERVER", "1")
+
+    assert half_adder.update_entropy(chunks=chunks, gpu=True) == expected
 
 
 def test_saved_partials_do_not_depend_on_where_they_were_computed(
-    half_adder: Circuitropy,
+    gpu_adapter: None, half_adder: Circuitropy
 ) -> None:
     gate = half_adder.node[0]["id"]
     half_adder.update_entropy(chunks=2, save_entropy=True, gpu=False)
     expected = half_adder.energy_in(gate)
-    try:
-        half_adder.update_entropy(chunks=2, save_entropy=True, gpu=True)
-    except IronSimError:
-        pytest.skip("no usable video card")
+    half_adder.update_entropy(chunks=2, save_entropy=True, gpu=True)
     assert half_adder.energy_in(gate) == expected
 
 
@@ -97,6 +112,37 @@ def test_requiring_a_missing_gpu_is_an_error_but_auto_is_not(
     assert math.isclose(half_adder.update_entropy(chunks=2), 3.7548875021634682)
     with pytest.raises(IronSimError):
         half_adder.update_entropy(chunks=2, gpu=True)
+
+
+def _xor_ladder(n_pis: int, n_gates: int) -> dict:
+    """A chain of XORs that soon depends on every input, so it must be swept."""
+    nodes = []
+    support = {pi: {pi} for pi in range(n_pis)}
+    for k in range(n_gates):
+        gate = n_pis + k
+        fanin = [gate - 1 if k else 0, (k + 1) % n_pis]
+        support[gate] = support[fanin[0]] | support[fanin[1]]
+        nodes.append(
+            {
+                "id": gate,
+                "fanin": [[source, 0] for source in fanin],
+                "fanout": [{"input": [0, 1], "invert": [0, 0], "op": "^"}],
+                "level": k + 1,
+                "suport": sorted(support[gate]),
+            }
+        )
+    pis = list(range(n_pis))
+    return {"file_name": "ladder", "pis": pis, "pos": [n_pis + n_gates - 1], "nodes": nodes}
+
+
+def test_auto_takes_a_large_sweep_to_hardware_only() -> None:
+    # 100 gates over 2^28 vectors: enough to pay for opening a video card.
+    hardware = [line for line in adapters() if "· Cpu ·" not in line]
+    with IronSimServer() as server:
+        response = server.simulate(_xor_ladder(28, 100))
+        on_cpu = server.simulate(_xor_ladder(28, 100), mode="cpu")
+    assert response["backend"] == ("gpu" if hardware else "chunk")
+    assert response["total_entropy"] == on_cpu["total_entropy"]
 
 
 def test_wide_gates_need_an_explicit_choice() -> None:

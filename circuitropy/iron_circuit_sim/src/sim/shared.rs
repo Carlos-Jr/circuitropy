@@ -498,17 +498,17 @@ mod tests {
         let last_mask = last_word_mask_from_total(total_bits);
         for w in 0..n_words {
             let mask = if w + 1 == n_words { last_mask } else { !0u64 };
-            for p in 0..n_patterns {
+            for (p, count) in counts.iter_mut().enumerate() {
                 let mut pm = mask;
-                for i in 0..n {
+                for (i, signal) in signals.iter().enumerate() {
                     let bit = (p >> (n - 1 - i)) & 1;
                     if bit == 1 {
-                        pm &= signals[i][w];
+                        pm &= signal[w];
                     } else {
-                        pm &= !signals[i][w];
+                        pm &= !signal[w];
                     }
                 }
-                counts[p] += pm.count_ones() as u64;
+                *count += u64::from(pm.count_ones());
             }
         }
         counts

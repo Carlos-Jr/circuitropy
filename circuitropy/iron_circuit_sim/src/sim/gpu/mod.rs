@@ -647,10 +647,15 @@ mod tests {
     /// Open a GPU or explain why the differential test cannot run. Machines
     /// without a usable adapter (CI containers, headless builders) skip rather
     /// than fail — the CPU backends are still covered by their own tests.
+    /// With `CIRCUIT_SIM_REQUIRE_GPU` set, a missing adapter fails the test
+    /// instead, so a run that is meant to cover the GPU cannot pass without it.
     fn simulator() -> Option<GpuSimulator> {
         match GpuSimulator::open() {
             Ok(sim) => Some(sim),
             Err(e) => {
+                if std::env::var_os("CIRCUIT_SIM_REQUIRE_GPU").is_some() {
+                    panic!("CIRCUIT_SIM_REQUIRE_GPU is set but no GPU opened: {}", e);
+                }
                 eprintln!("skipping GPU differential test: {}", e);
                 None
             }
