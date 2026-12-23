@@ -270,6 +270,9 @@ tb.write_verilog("rebuilt.v", module_name="rebuilt")
 When `module_name` is not provided, the library derives the name from
 `file_name` or uses a default name.
 
+A majority is written as a sum of products, whose size grows exponentially with
+its inputs: more than 19 raise `ValueError`.
+
 ## Module-level API
 
 Beyond the `Circuitropy` class, the package exports:

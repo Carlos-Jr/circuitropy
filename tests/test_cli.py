@@ -170,7 +170,7 @@ def test_batch_reports_every_netlist_despite_a_broken_one(
     netlists = tmp_path / "netlists"
     (netlists / "sub").mkdir(parents=True)
     _netlist(netlists / "a.v")
-    _netlist(netlists / "broken.v", "assign y = a ^ b;")
+    _netlist(netlists / "broken.v", "assign y = a + b;")
     _netlist(netlists / "sub" / "c.sv", TWO_GATES)
     report = tmp_path / "reports" / "out.csv"
 

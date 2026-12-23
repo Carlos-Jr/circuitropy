@@ -68,6 +68,9 @@ Each entry in `tb.node` represents a logic gate:
 | `M` | Majority |
 | `-` | WIRE/unary |
 
+`&`, `|` and `^` take any number of operands, `M` an odd number, and `-` exactly
+one.
+
 ## Create an object manually
 
 ```python

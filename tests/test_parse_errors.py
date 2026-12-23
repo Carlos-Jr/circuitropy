@@ -1,6 +1,7 @@
 """What the schema, the Verilog importer and the Verilog writer refuse."""
 
 import copy
+import itertools
 import json
 from pathlib import Path
 
@@ -122,18 +123,27 @@ def test_extract_overview_drops_the_envelope() -> None:
     ("expr", "message"),
     [
         ("", "empty"),
-        ("a ^ b", "Unsupported token"),
+        ("a + b", "Unsupported token"),
         ("a[0] & b", "Unsupported token"),
+        ("!a", "Unsupported token"),
         ("(a & b", "unbalanced"),
         ("a) & (b", "unbalanced"),
-        ("a & b | c", "only allow"),
-        ("(a | b) & c", "Mixed operators"),
-        ("a & b & c", "1 or 2 literals"),
         ("a b", "Literals"),
         ("~&", "Literals"),
+        ("()", "Literals"),
+        ("a &", "Literals"),
+        ("a && b", "Literals"),
+        ("a || b", "Literals"),
+        ("^a", "Literals"),
+        ("~|a", "Literals"),
+        ("&a", "Literals"),
+        ("a ~ b", "Literals"),
         ("a & z", "Unknown signal"),
+        ("a ^ z", "Unknown signal"),
+        ("(a & z) | (a & z)", "Unknown signal"),
         ("2'b10", "Only 1-bit"),
         ("1'bx", "only 0/1"),
+        ("1'b0 & a & 2'b10", "Only 1-bit"),
     ],
 )
 def test_unsupported_expressions(expr: str, message: str) -> None:
@@ -166,6 +176,41 @@ def test_unsupported_netlists(tmp_path: Path, body: str, message: str) -> None:
     netlist.write_text(f"module bad(y);\n{body}\nendmodule\n", encoding="utf-8")
     with pytest.raises(ValueError, match=message):
         Circuitropy(str(netlist))
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "a & b | c",
+        "(a | b) & c",
+        "a ^ b & c",
+        "~(a ^ b) | c",
+        # Majorities of 3 with a product missing, repeated in place of
+        # another, or with one polarity flipped.
+        "(a & b) | (a & c)",
+        "(a & b) | (a & b) | (a & c)",
+        "(a & b) | (a & c) | (~b & c)",
+        "(a | b) & (a | c) & (b | ~c)",
+        # A majority of 5 with its last product missing.
+        " | ".join("&".join(p) for p in list(itertools.combinations("abcde", 3))[:-1]),
+        # A majority of 5 with one polarity flipped in one product.
+        " | ".join("&".join(p) for p in itertools.combinations("abcde", 3)).replace(
+            "c&d&e", "c&d&~e"
+        ),
+        " | ".join(f"(x{i} & y{i})" for i in range(7)),
+    ],
+)
+def test_expressions_that_need_more_than_one_gate(expr: str) -> None:
+    known = ["a", "b", "c", "d", "e"] + [f"{n}{i}" for n in "xy" for i in range(7)]
+    with pytest.raises(ValueError, match=r"not a single gate.*one assign per gate"):
+        extract_gate_from_expr(expr, known, "y")
+
+
+def test_a_long_refused_expression_is_shortened_in_the_message() -> None:
+    expr = "a & b | " * 1000 + "c"
+    with pytest.raises(ValueError, match="not a single gate") as raised:
+        extract_gate_from_expr(expr, ["a", "b", "c"], "y")
+    assert len(str(raised.value)) < 200
 
 
 # -- Verilog export ----------------------------------------------------------
@@ -324,3 +369,19 @@ def test_a_wrong_type_anywhere_is_a_schema_error(make) -> None:
 @pytest.mark.parametrize("document", [None, 3, [], "text"])
 def test_a_document_that_is_not_an_object(document) -> None:
     assert schema.collect_errors(document) == ["Top-level JSON value must be an object"]
+
+
+def test_the_writer_refuses_a_majority_too_wide_to_expand(tmp_path: Path) -> None:
+    node = {
+        "id": 21,
+        "fanin": [[pi, 0] for pi in range(21)],
+        "fanout": [{"input": list(range(21)), "invert": [0] * 21, "op": "M"}],
+        "level": 1,
+        "suport": list(range(21)),
+    }
+    document = {"file_name": "wide.v", "pis": list(range(21)), "pos": [21], "nodes": [node]}
+    output = tmp_path / "wide.v"
+
+    with pytest.raises(ValueError, match=r"Node 21 .*majority of 21 inputs.*at most 19"):
+        Circuitropy.from_json(document).write_verilog(str(output))
+    assert not output.exists()

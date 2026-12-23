@@ -244,11 +244,24 @@ Use `orientation="vertical"` for the vertical layout.
 
 ## Verilog parser notes
 
-- The parser supports combinational `assign` expressions using `&`, `|`, and
-  `~`.
-- One-bit constants `1'b0` and `1'b1` are accepted.
-- Operators such as `^` and `+` are not parsed from Verilog input. A circuit that
-  uses them, from JSON for example, can be exported to Verilog but not read back.
+- An `assign` may use `~`, `&`, `^`, `~^` (or `^~`), `|`, parentheses and the
+  one-bit constants `1'b0` and `1'b1`, with Verilog precedence.
+- Its expression must compute one gate: a wire or a constant, or an AND, OR,
+  XOR or majority of signals, each possibly inverted. So `~(a & b)` is read as
+  `~a | ~b`, and both assignments below give one node each, an XOR and a
+  majority:
+
+  ```verilog
+  assign s  = a ^ b ^ cin;
+  assign co = (a & b) | (cin & (a ^ b));
+  ```
+
+- An expression that needs more than one gate, such as `(a & b) | c`, is
+  refused: the energy depends on which gates build it, so write one `assign` per
+  gate. A majority is recognised over any number of operands when written as a
+  sum of products (or product of sums); other forms are recognised over at most
+  12 signals.
+- Reduction operators, `&&`, `||`, `!` and arithmetic operators are not parsed.
 - Buses and arrays are not supported: declare one signal per bit.
 - Both port styles are read: names in the header with separate declarations, and
   ANSI headers such as `module m(input a, input b, output y);`.

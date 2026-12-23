@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The Verilog importer reads XOR, XNOR, majority and gates with three or more
+  inputs, so what `write_verilog` exports can be read back. An `assign` is still
+  one node: an expression that needs more than one gate is refused.
+
+### Changed
+
+- `write_verilog` refuses a majority of more than 19 inputs, whose sum of
+  products is too large to write.
+
+### Fixed
+
+- The energy of a majority that lists the same signal more than once is now
+  exact. `M(a, a, b)` is just `a`, so it erases nothing; it used to count 1 bit.
+
 ## [0.2.0] - 2026-12-23
 
 Entropy simulation now runs on the video card (AMD, NVIDIA, Intel or Apple)
