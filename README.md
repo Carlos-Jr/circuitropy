@@ -15,6 +15,8 @@ In practice, it lets you:
   and the CPU otherwise, with identical results.
 - **Transform** circuits with energy-oriented (EO) and depth-oriented (DO)
   passes, external ABC scripts, or your own passes chained in a pipeline.
+- **Recognise** the majority and XOR gates that synthesis tools break into ANDs
+  and ORs, whenever putting them back saves energy.
 - **Compare** the original and optimized versions of a circuit, side by side or
   in batch over a directory of netlists (CSV report).
 - **Export** results as versioned JSON, reconstructed Verilog, or DAG images.
@@ -76,6 +78,7 @@ Other useful CLI commands:
 ```bash
 circuitropy compare original.v optimized.v            # side-by-side metrics
 circuitropy optimize circuit.v --method eo -o out.json
+circuitropy optimize circuit.v --method majority      # AND/OR gates into majorities
 circuitropy optimize circuit.aig --backend abc --script "balance; rewrite"  # needs ABC
 circuitropy batch benchmarks/ -o results.csv          # CSV report for a directory
 circuitropy visualize circuit.v                       # render the DAG

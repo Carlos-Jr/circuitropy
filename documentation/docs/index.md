@@ -14,6 +14,8 @@ total Shannon entropy related to information loss at logic gates.
 - Render DAG images with Matplotlib and NetworkX.
 - Apply the `ENERGY_ORIENTED` and `DEPTH_ORIENTED` methods with the bundled
   Rust transformer.
+- Recognise the majority and XOR gates that synthesis tools break into ANDs and
+  ORs, when putting them back saves energy (`MAJORITY`).
 - Compute Shannon entropy with the bundled Rust simulator, on the video card
   whenever that is faster, served by a persistent process for repeated
   evaluations.
@@ -57,6 +59,8 @@ print(optimized_energy)
 - [DAG Visualization](guides/visualization.md): image generation and visual
   conventions.
 - [Apply Optimizations](guides/optimization.md): applying optimization methods.
+- [Majority Recognition](guides/majority.md): from AND/OR gates to majorities, and
+  the method behind it.
 - [Passes & Pipelines](guides/passes.md): the extensible pass registry.
 - [ABC Integration](guides/abc.md): synthesis trajectories with Berkeley ABC.
 - [Shannon Entropy](guides/entropy.md): computation modes and the Rust simulator.

@@ -3,7 +3,7 @@
 ## Imports
 
 ```python
-from circuitropy import DEPTH_ORIENTED, ENERGY_ORIENTED, Circuitropy
+from circuitropy import DEPTH_ORIENTED, ENERGY_ORIENTED, MAJORITY, Circuitropy
 ```
 
 ## `Circuitropy(verilog_path=None)`
@@ -46,7 +46,7 @@ Returns a deep copy of the object.
 tb2 = tb.copy()
 ```
 
-## `apply(method)`
+## `apply(method, **options)`
 
 Applies a registered transformation to the current circuit. The method mutates
 the object (refreshes `file_name`, `pi`, `po`, `node`, and resets `entropy`) and
@@ -54,14 +54,16 @@ returns the same instance.
 
 ```python
 tb.apply(ENERGY_ORIENTED)
+tb.apply(MAJORITY, max_inputs=5)
 ```
 
 Accepted methods:
 
-- `ENERGY_ORIENTED`
-- `DEPTH_ORIENTED`
+- `ENERGY_ORIENTED` and `DEPTH_ORIENTED`, which take no options.
+- `MAJORITY`, with the options `max_inputs=3`, `xor=True`, `objective="energy"`
+  and `gpu=None`. See [Majority Recognition](../guides/majority.md#options).
 
-The transformation runs through the `eo_do_rs` Rust binary
+EO and DO run through the `eo_do_rs` Rust binary
 (`circuitropy/eo_do_rs/target/release/eo_do_rs`).
 Build it once with `RUSTFLAGS="-C target-cpu=native" cargo build --release`
 inside `circuitropy/eo_do_rs/`.
@@ -285,5 +287,5 @@ Beyond the `Circuitropy` class, the package exports:
 | `Pipeline`, `OptimizationContext`, `OptimizationPass`, `OptimizationResult`, `PipelineReport` | Pass/pipeline framework. See [Passes & Pipelines](../guides/passes.md). |
 | `register_pass(name, factory)` / `get_pass(name, **options)` | Extend or query the pass registry. |
 | `SCHEMA_NAME`, `SCHEMA_VERSION`, `SchemaError` | JSON schema constants and validation error. |
-| `DEPTH_ORIENTED`, `ENERGY_ORIENTED` | Method constants for `apply()`. |
+| `DEPTH_ORIENTED`, `ENERGY_ORIENTED`, `MAJORITY` | Method constants for `apply()`. |
 | `__version__` | Package version (single source, read by the build backend). |
