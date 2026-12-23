@@ -3,17 +3,41 @@
 ## Requirements
 
 - Python 3.10 or newer.
-- Rust/Cargo to build the entropy simulator and the EO/DO transformer.
+- Rust/Cargo, only to build from source: the Linux wheels already carry the
+  compiled entropy simulator and EO/DO transformer.
 - `matplotlib` and `networkx` for DAG visualization.
 
 ## Install the package
 
-`pyproject.toml` is the single source of dependencies. From the repository
-root:
+### From PyPI (Linux)
+
+On x86_64 and ARM Linux with glibc 2.28 or newer (Debian 10, Ubuntu 18.10,
+RHEL 8 and later) the wheel comes with everything, GPU support included:
 
 ```bash
+pip install circuitropy
+pip install "circuitropy[viz]"   # also DAG rendering and plots
+```
+
+Nothing has to be compiled; to use a video card, install its
+[driver](#video-cards-and-other-systems).
+
+### From a clone
+
+On Windows and macOS, on other Linux systems, and to work on the code, build the
+Rust part from a clone of the repository. Building from source with
+`-C target-cpu=native` also gives a faster CPU simulator than the portable one
+in the wheel.
+
+```bash
+git clone https://github.com/Carlos-Jr/circuitropy.git
+cd circuitropy
 python -m pip install -e ".[viz]"
 ```
+
+Then build the [simulator](#build-the-rust-simulator) and the
+[transformer](#build-the-rust-eodo-transformer).
+`pyproject.toml` is the single source of dependencies.
 
 Available extras:
 
@@ -50,13 +74,15 @@ To build the package distribution files:
 python -m build
 ```
 
-The generated artifacts are written to `dist/`.
+The generated artifacts are written to `dist/`. A wheel built this way carries no
+binaries; the released Linux wheels are built by
+`scripts/build_linux_wheel.sh`, whose header shows how to run it.
 
 ## Build the Rust simulator
 
-`update_entropy()` calls the `circuit_sim` binary located at
-`circuitropy/iron_circuit_sim/target/release/circuit_sim`. Build it once before
-computing entropy:
+`update_entropy()` calls the `circuit_sim` binary. In a clone it is
+`circuitropy/iron_circuit_sim/target/release/circuit_sim`, which takes precedence
+over the one shipped in a wheel. Build it once before computing entropy:
 
 ```bash
 cd circuitropy/iron_circuit_sim
@@ -143,9 +169,9 @@ force it with `--gpu` or `--no-gpu`.
 ## Build the Rust EO/DO transformer
 
 `apply(ENERGY_ORIENTED)` and `apply(DEPTH_ORIENTED)` call the `eo_do_rs`
-binary located at `circuitropy/eo_do_rs/target/release/eo_do_rs` and refresh
-`file_name`, `pi`, `po`, and `node` from its result. Build it once before running
-`apply()`:
+binary and refresh `file_name`, `pi`, `po`, and `node` from its result. In a
+clone it is `circuitropy/eo_do_rs/target/release/eo_do_rs`; build it once before
+running `apply()`:
 
 ```bash
 cd circuitropy/eo_do_rs
@@ -220,6 +246,10 @@ Use `orientation="vertical"` for the vertical layout.
 - The parser supports combinational `assign` expressions using `&`, `|`, and
   `~`.
 - One-bit constants `1'b0` and `1'b1` are accepted.
-- Operators such as `^` and `+` are not parsed from Verilog input.
+- Operators such as `^` and `+` are not parsed from Verilog input. A circuit that
+  uses them, from JSON for example, can be exported to Verilog but not read back.
+- Buses and arrays are not supported: declare one signal per bit.
+- Both port styles are read: names in the header with separate declarations, and
+  ANSI headers such as `module m(input a, input b, output y);`.
 - Each `assign` generates one node with a single `fanout` entry.
 - Unary assignments are represented with `op: "-"`.

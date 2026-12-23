@@ -640,7 +640,7 @@ response per line (flushed after every request):
 
 ```text
 {"cmd":"ping"}
-  → {"ok":true,"pong":true,"version":"0.1.0"}
+  → {"ok":true,"pong":true,"version":"0.2.0"}
 {"cmd":"sim","circuit":{...overview JSON...},"mode":"auto|cpu|full|chunk|gpu",
  "start":u64?,"count":u64?,"block_size":u64?,"per_gate":bool?,"force_memory":bool?}
   → {"ok":true,"total_entropy":f64,"n_nodes":n,"n_pis":k,

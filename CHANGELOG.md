@@ -7,40 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+Entropy simulation now runs on the video card (AMD, NVIDIA, Intel or Apple)
+whenever that is faster, with the same counts as on the CPU. On Linux,
+`pip install circuitropy` is all it takes: the wheels carry the compiled
+simulator and EO/DO transformer. Importing and transforming large circuits is
+much faster, and circuits can be read straight from AIGER files.
+
+### Upgrading from 0.1.0
+
+- The video card is used by default. Pass `gpu=False` (CLI `--no-gpu`) to stay
+  on the CPU.
+- `validate_schema()` is stricter and rejects what the simulator rejects:
+  supports that miss an input, wires and majorities with a wrong number of
+  operands, and outputs without inputs.
+- A netlist with a combinational loop is now an error; it used to get level 0.
+- Verilog buses and arrays (`input [3:0] a`) are now an error. They used to be
+  read as single bits without any warning, so **results of 0.1.0 for such files
+  are wrong**. Ranges with two equal ends, such as `[0:0]`, are still accepted.
+- Circuit documents with values of the wrong type, such as `true` or `1.0` where
+  an integer is expected, are rejected.
+- Levels follow the signals a gate really reads, so an operand cancelled by a
+  constant (`x & 1'b0`) no longer raises them: depth can be lower than before.
+- The total entropy is added up in a fixed order, so its last digit can differ
+  from 0.1.0.
+- Building from source needs Rust 1.88 or newer.
+
 ### Added
-- "Video cards and other systems" in Getting Started: drivers per system and
-  card, building on Windows, checking that the card is found, and what has been
-  tested.
-- The simulator runs on the video card by default whenever it is expected to be
-  faster. `circuit_sim --mode auto` estimates the cost of each strategy and falls
-  back to the CPU without a usable card; `cpu` is the same choice without the GPU.
-  In Python, `gpu=None` (the new default of `update_entropy`) means automatic,
-  `True` requires the card and `False` rules it out. `gate_energies`,
-  `entropy_by_level`, `plot_entropy_by_level`, `abc_trajectory`,
-  `OptimizationContext` and pipeline files take the same option, and the CLI has
-  `--gpu`/`--no-gpu`. It now also works with `save_entropy=True` and
-  `CIRCUITROPY_NO_SERVER=1`.
-- `circuit_sim --json` prints the total entropy in full precision and the backend
-  that ran; server responses carry the same `backend` field.
-- `circuitropy doctor` reports the video card, and the CLI reads binary AIGER
-  (`.aig`) through ABC.
-- GPU simulation backend in `iron_circuit_sim`, built on wgpu so the same code
-  runs on Vulkan, Metal, DX12 and GL (AMD, NVIDIA, Intel, Apple). One GPU
-  invocation owns one 128-vector block and runs the whole circuit for it, since
-  the bit-parallel kernel makes words independent. Reachable as
-  `circuit_sim --mode gpu`, `{"cmd":"sim","mode":"gpu"}` on the JSONL server,
-  `Circuitropy.update_entropy(gpu=True)`, and `SimMode::Gpu` /
-  `GpuSimulator` from Rust. Counts are bit-identical to the CPU backends; the
-  test suite asserts that on random circuits, unaligned ranges and multi-tile
-  sweeps.
-- Automatic GPU discovery: `circuit_sim devices` lists reachable adapters with
-  backend, driver, buffer limits and free memory (DRM sysfs, `nvidia-smi` or
-  host RAM depending on the device), ranking discrete GPUs first. Overridable
-  with `CIRCUIT_SIM_GPU_DEVICE` and `CIRCUIT_SIM_GPU_TILE`. The GPU backend is
-  the default `gpu` cargo feature; `--no-default-features` (or
-  `./fast_start.sh --no-gpu`) builds without the wgpu dependency tree.
-- `scripts/bench_gpu.py`: runs the same sweep in several modes, compares the
-  state-count reports byte for byte and prints a timing table.
+- Linux wheels (x86_64 and ARM, glibc 2.28+) with the Rust binaries included.
+- The source distribution now holds the Rust sources and the tests, so other
+  systems can build from it.
+- Python 3.13 and 3.14 are supported.
+- GPU backend in `circuit_sim`, built on wgpu (Vulkan, Metal, DX12 or GL), on by
+  default. Also `--mode gpu`, `update_entropy(gpu=True)` and `GpuSimulator` in
+  Rust.
+- Automatic choice of the fastest simulation: `circuit_sim --mode auto` falls
+  back to the CPU without a usable card, and `cpu` rules the card out. The CLI
+  has `--gpu`/`--no-gpu`, and pipelines and entropy queries take `gpu`.
+- `circuit_sim devices` lists the video cards. `CIRCUIT_SIM_GPU_DEVICE` picks
+  one and `CIRCUIT_SIM_GPU_TILE` limits the memory used.
+- AIGER input (`.aig` and `.aag`) in `circuit_sim`, and `.aig` files in the CLI
+  through ABC.
+- `circuit_sim --json` prints the total entropy in full precision and the
+  backend that ran.
+- `circuitropy doctor` reports the video card.
+- "Video cards and other systems" in Getting Started.
+- `scripts/bench_gpu.py` compares the simulation modes.
+
+### Changed
+- Much faster simulation with the same counts. Whole-table sweep of `sin.v` (24
+  inputs, 5416 gates): 1.87 s to 0.27 s on 16 CPU threads, and 0.11 s on the
+  video card.
+- `sin.v` loads in 0.08 s instead of 2.9 s.
+- `eo_do_rs` is up to 19× faster on large circuits and no longer depends on
+  `rayon`.
+- Circuits returned by `run_abc()` and `abc_trajectory()` keep the original file
+  name.
+- `visualize_dag()` writes its level notes in English.
+
+### Fixed
+- ANSI-style port headers (`module m(input a, input b, output y);`) gave an extra
+  input in place of the output, or an error. The gates and their entropy were
+  right, the lists of inputs and outputs were not.
+- Declarations with no space before the range (`output[0:0] z`) were ignored.
+- `validate_schema()` reports malformed documents as `SchemaError`; some of them
+  raised `TypeError`.
+- `circuitropy doctor` failed when its output was redirected on Windows.
+- Windows: the `.exe` binaries are found, their output is read as UTF-8, and
+  `run_parallel_chunks.py` no longer needs `/tmp`.
+- Repeated runs agree on the total entropy to the last digit.
+- `eo_do_rs` reports malformed overviews as errors instead of panicking.
+- Bad arguments to `circuit_sim` are error messages instead of panics.
+- The CLI reports simulator, ABC and missing-dependency errors without a
+  traceback.
+- `analyze --json -o` no longer mixes a status line into the JSON output.
+- ABC accepts input paths with spaces.
+- The `abc` pass works with ABC builds that do not load `abc.rc`: `resyn` and
+  `resyn2` are expanded by the library.
+
+## [0.1.0] - 2026-07-27
+
+### Added
+- Initial release: Verilog netlist parsing to overview DAGs, EO/DO
+  optimizations (Python and Rust `eo_do_rs` backends), Shannon-entropy
+  estimation with the bundled `iron_circuit_sim` Rust simulator, DAG and
+  entropy-by-level visualization, JSON/Verilog export.
 - Installed CLI `circuitropy` with subcommands `analyze`, `compare`, `optimize`,
   `batch`, `visualize` and `doctor` (`circuitropy doctor` diagnoses Python,
   Rust backends, optional tools and runs a minimal end-to-end circuit).
@@ -61,25 +113,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   issue templates and GitHub Actions workflows for CI and PyPI releases.
 
 ### Changed
-- Opening the video card is faster: on Linux only the Vulkan drivers of the
-  cards present are loaded, instead of one for every vendor installed (42 ms to
-  25 ms on the machine measured). Setting a loader variable such as
-  `VK_DRIVER_FILES` turns this off.
-- `--mode gpu` opens the card while it reads the circuit.
-- Faster simulation with the same counts. Whole-table sweep of `sin.v` (24 PIs,
-  5416 gates): 1.87 s to 0.27 s on 16 CPU threads, 0.25 s to 0.11 s on the GPU
-  with `--mode gpu`, including opening it.
-- The Verilog importer computes levels and supports in one pass: `sin.v` loads in
-  0.08 s instead of 2.9 s. Levels follow the signals a gate really reads, so an
-  operand cancelled by a constant (`x & 1'b0`) no longer raises them.
-- `eo_do_rs` is up to 19× faster on large circuits, no longer depends on `rayon`,
-  and reports malformed overviews as errors instead of panicking.
-- `validate_schema()` now rejects what the simulator rejects: supports that miss an
-  input, wires and majorities with a wrong number of operands, and outputs without
-  inputs.
-- Circuits returned by `run_abc()` and `abc_trajectory()` keep the original file
-  name instead of a temporary one.
-- `visualize_dag()` writes its level notes in English.
 - Dependencies are now declared only in `pyproject.toml` via extras
   (`viz`, `test`, `docs`, `dev`); `requirements*.txt` files were removed and
   `fast_start.sh` installs the package with `pip install -e ".[extras]"`.
@@ -89,18 +122,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   envelope keeps the bundled Rust binaries compatible with the same files).
 
 ### Fixed
-- Windows: the Python package finds the `circuit_sim.exe` and `eo_do_rs.exe`
-  binaries and reads their output as UTF-8, and `run_parallel_chunks.py` no
-  longer needs `/tmp`.
-- The total entropy is added up in a fixed order, so repeated runs agree to the
-  last digit.
-- Combinational loops in a netlist are reported instead of getting level 0.
-- Bad arguments to `circuit_sim` are error messages instead of panics, and the
-  CLI reports simulator, ABC and missing-dependency errors without a traceback.
-- `analyze --json -o` no longer mixes a status line into the JSON output, and ABC
-  accepts input paths with spaces.
-- The `abc` pass works with ABC builds that do not load `abc.rc`: `resyn` and
-  `resyn2` are expanded by the library.
 - Entropy no longer gains a spurious bit per constant output. `assign po = 1'b0`
   (or `1'b1`) has no inputs, but the circuit schema has no constant op, so the
   parser lowers it to `anchor & ~anchor` over an arbitrary signal; the simulator
@@ -118,10 +139,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `generate_overviews.py` (replaced by `circuitropy analyze <file> -o <file>.json`).
 - Generated artifacts (PNG/CSV outputs) are no longer tracked in the repository.
 
-## [0.1.0]
-
-### Added
-- Initial release: Verilog netlist parsing to overview DAGs, EO/DO
-  optimizations (Python and Rust `eo_do_rs` backends), Shannon-entropy
-  estimation with the bundled `iron_circuit_sim` Rust simulator, DAG and
-  entropy-by-level visualization, JSON/Verilog export.
+[Unreleased]: https://github.com/Carlos-Jr/circuitropy/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Carlos-Jr/circuitropy/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Carlos-Jr/circuitropy/releases/tag/v0.1.0
