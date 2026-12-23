@@ -38,6 +38,8 @@ circuits in which a synthesis tool broke them into ANDs and ORs.
 
 - The energy of a majority that lists the same signal more than once is now
   exact. `M(a, a, b)` is just `a`, so it erases nothing; it used to count 1 bit.
+- Drawing a circuit or its energy profile no longer needs a window system. It
+  failed on machines with an incomplete Tk, even though it only writes a file.
 
 ## [0.2.0] - 2026-12-23
 
