@@ -116,6 +116,8 @@ def _run_abc_commands(commands: Sequence[str], work_dir: Path) -> str:
         cwd=work_dir,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     output = "\n".join(part for part in (completed.stdout, completed.stderr) if part)

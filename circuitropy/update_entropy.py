@@ -40,7 +40,11 @@ def _server_mode(gpu: bool | None) -> str:
 def _run_json(*args: str) -> dict[str, Any]:
     """Run ``circuit_sim <args> --json`` and return the object it prints."""
     result = subprocess.run(
-        [str(_BINARY), *args, "--json"], capture_output=True, text=True, check=False
+        [str(_BINARY), *args, "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
     )
     if result.returncode != 0:
         raise IronSimError(
@@ -129,6 +133,7 @@ def _run_chunks(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    encoding="utf-8",
                     env=child_env,
                 ),
             )
@@ -380,6 +385,7 @@ def energy_in(self, gate_id: int, detailed: bool = False):
             [str(_BINARY), "energy", str(gate_id_int), *partials, "--json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
     except subprocess.CalledProcessError as exc:

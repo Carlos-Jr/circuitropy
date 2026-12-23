@@ -359,6 +359,7 @@ def _doctor_gpu(iron_binary: Path) -> None:
             [str(iron_binary), "devices"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=30,
             check=False,
         )

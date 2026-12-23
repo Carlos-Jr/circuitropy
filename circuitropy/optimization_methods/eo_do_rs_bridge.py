@@ -12,13 +12,15 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .._platform import executable_name
+
 Overview = dict[str, Any]
 
 _ENV_BIN = "CIRCUITROPY_EODO_BIN"
 
-_BIN_CANDIDATES = (
-    Path(__file__).resolve().parents[1] / "eo_do_rs" / "target" / "release" / "eo_do_rs",
-    Path(__file__).resolve().parents[1] / "eo_do_rs" / "target" / "debug" / "eo_do_rs",
+_TARGET_DIR = Path(__file__).resolve().parents[1] / "eo_do_rs" / "target"
+_BIN_CANDIDATES = tuple(
+    _TARGET_DIR / profile / executable_name("eo_do_rs") for profile in ("release", "debug")
 )
 
 

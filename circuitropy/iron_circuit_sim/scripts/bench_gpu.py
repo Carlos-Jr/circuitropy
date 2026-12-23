@@ -13,7 +13,7 @@ Comportamento:
 O tempo reportado é o de compute (o que o simulador imprime), não o do processo
 inteiro: parsing do JSON e escrita do relatório são iguais nos dois caminhos.
 Para GPU, `kernel` é só o tempo dos dispatches e `compute` inclui abrir o
-device e compilar o shader — um custo fixo de ~50 ms que só importa em
+device e compilar o shader — um custo fixo de ~25 ms que só importa em
 varreduras curtas.
 """
 
@@ -68,7 +68,8 @@ def build_or_find_binary(repo_root: Path) -> Path:
         check=True,
         cwd=repo_root,
     )
-    sim_bin = repo_root / "target" / "release" / "circuit_sim"
+    exe = ".exe" if sys.platform == "win32" else ""
+    sim_bin = repo_root / "target" / "release" / f"circuit_sim{exe}"
     if not sim_bin.is_file() or not os.access(sim_bin, os.X_OK):
         raise SystemExit(f"Simulator binary not found or not executable: {sim_bin}")
     return sim_bin
@@ -109,7 +110,7 @@ def run_once(
             cmd += ["--count", str(count)]
 
     wall = time.perf_counter()
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     wall = (time.perf_counter() - wall) * 1000.0
     if proc.returncode != 0:
         raise SystemExit(f"mode {mode} failed:\n{proc.stderr}")

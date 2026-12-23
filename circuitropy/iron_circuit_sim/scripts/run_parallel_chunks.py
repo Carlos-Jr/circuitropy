@@ -83,7 +83,8 @@ def build_or_find_binary(repo_root: Path) -> Path:
         check=True,
         cwd=repo_root,
     )
-    sim_bin = repo_root / "target" / "release" / "circuit_sim"
+    exe = ".exe" if sys.platform == "win32" else ""
+    sim_bin = repo_root / "target" / "release" / f"circuit_sim{exe}"
     if not sim_bin.is_file() or not os.access(sim_bin, os.X_OK):
         raise SystemExit(f"Simulator binary not found or not executable: {sim_bin}")
     return sim_bin
@@ -146,7 +147,7 @@ def run_parallel_chunks(
     json_stem = json_path.stem
     merged_output = repo_root / f"{json_stem}.chunks-{num_chunks}.merged.txt"
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="circuit_sim_chunks.", dir=os.environ.get("TMPDIR", "/tmp")))
+    temp_dir = Path(tempfile.mkdtemp(prefix="circuit_sim_chunks."))
     success = False
     simulation_started = time.perf_counter()
 
@@ -181,6 +182,7 @@ def run_parallel_chunks(
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
                 cwd=repo_root,
                 env=child_env,
             )
@@ -208,6 +210,7 @@ def run_parallel_chunks(
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             cwd=repo_root,
         )
         if merge_result.stderr:

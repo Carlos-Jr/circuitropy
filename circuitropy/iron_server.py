@@ -14,7 +14,15 @@ import subprocess
 import threading
 from pathlib import Path
 
-_BINARY = Path(__file__).parent / "iron_circuit_sim" / "target" / "release" / "circuit_sim"
+from ._platform import executable_name
+
+_BINARY = (
+    Path(__file__).parent
+    / "iron_circuit_sim"
+    / "target"
+    / "release"
+    / executable_name("circuit_sim")
+)
 
 
 class IronSimError(RuntimeError):
@@ -55,6 +63,7 @@ class IronSimServer:
             stdout=subprocess.PIPE,
             stderr=None if self._show_progress else subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
             env=env,
         )
         response = self._request_locked({"cmd": "ping"})
