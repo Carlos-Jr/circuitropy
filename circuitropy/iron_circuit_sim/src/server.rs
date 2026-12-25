@@ -5,6 +5,7 @@
 use std::any::Any;
 use std::io::{self, BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::json;
@@ -118,12 +119,51 @@ fn handle_line(line: &str, session: &mut Option<IncrementalCircuit>) -> (serde_j
         ),
         "exit" => (json!({"ok": true, "bye": true}), true),
         "sim" => (handle_sim(&request), false),
+        "overview" => (handle_overview(&request), false),
         cmd if cmd.starts_with("inc_") => (handle_incremental(cmd, &request, session), false),
         other => (
             json!({"ok": false, "error": format!("unknown cmd '{}'", other)}),
             false,
         ),
     }
+}
+
+/// Export the parsed graph without running a simulation or a synthesis pass.
+fn handle_overview(request: &Request) -> serde_json::Value {
+    let circuit = match request_circuit(request, "overview") {
+        Ok(circuit) => circuit,
+        Err(error) => return json!({"ok": false, "error": error}),
+    };
+    let file_name = request
+        .circuit_file
+        .as_deref()
+        .and_then(|path| Path::new(path).file_name())
+        .map_or_else(|| "circuit".into(), |name| name.to_string_lossy());
+    let nodes: Vec<_> = circuit
+        .levels
+        .iter()
+        .flat_map(|(&level, ids)| {
+            ids.iter().map({
+                let gates = &circuit.gates;
+                move |id| {
+                    let gate = &gates[id];
+                    let fanout: Vec<_> = gate.fanout.iter().map(|fo| json!({
+                    "input": fo.input_indices,
+                    "invert": fo.invert.iter().map(|&flag| u8::from(flag)).collect::<Vec<_>>(),
+                    "op": fo.op.as_str(),
+                })).collect();
+                    json!({
+                        "id": id, "fanin": gate.fanin, "fanout": fanout,
+                        "level": level, "suport": gate.support,
+                    })
+                }
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "circuit": {"file_name": file_name, "pis": circuit.pis, "pos": circuit.pos, "nodes": nodes},
+    })
 }
 
 /// Resolve the circuit a request refers to: inline overview JSON in `circuit`,
@@ -408,6 +448,9 @@ fn parse_fanout(request: &Request) -> Result<Vec<FanoutEntry>, String> {
         .enumerate()
         .map(|(i, spec)| {
             let op = Op::parse(&spec.op).map_err(|e| format!("fanout[{}]: {}", i, e))?;
+            if spec.invert.iter().any(|&v| v > 1) {
+                return Err(format!("fanout[{}]: invert flags must be 0 or 1", i));
+            }
             let invert = if spec.invert.is_empty() {
                 vec![false; spec.input.len()]
             } else {

@@ -34,6 +34,7 @@ DEFAULT_NETWORK_TYPE = "generic-combinational"
 
 WIRE_OP = "-"
 SUPPORTED_OPS = frozenset({"&", "|", "^", "M", WIRE_OP})
+MAX_GATE_ARITY = 28
 
 _OVERVIEW_KEYS = ("file_name", "pis", "pos", "nodes")
 _NODE_KEYS = ("id", "fanin", "fanout", "level", "suport")
@@ -438,6 +439,11 @@ def _validate_overview_semantics(overview: OverviewDict) -> list[str]:
                     f"fanin[{ref_index}] depends on"
                 )
 
+        if not node["fanout"]:
+            errors.append(f"{label}: fanout must have at least one output")
+        for field, entries in (("fanin", node["fanin"]), ("fanout", node["fanout"])):
+            if len(entries) > MAX_GATE_ARITY:
+                errors.append(f"{label}: {field} exceeds the maximum gate arity {MAX_GATE_ARITY}")
         for fanout_index, entry in enumerate(node["fanout"]):
             entry_label = f"{label}: fanout[{fanout_index}]"
             if not isinstance(entry, dict):

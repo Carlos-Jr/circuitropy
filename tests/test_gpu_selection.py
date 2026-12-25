@@ -136,13 +136,19 @@ def _xor_ladder(n_pis: int, n_gates: int) -> dict:
 
 
 def test_auto_takes_a_large_sweep_to_hardware_only() -> None:
-    # 100 gates over 2^28 vectors: enough to pay for opening a video card.
+    ladder = _xor_ladder(28, 100)
     hardware = [line for line in adapters() if "· Cpu ·" not in line]
     with IronSimServer() as server:
-        response = server.simulate(_xor_ladder(28, 100))
-        on_cpu = server.simulate(_xor_ladder(28, 100), mode="cpu")
-    assert response["backend"] == ("gpu" if hardware else "chunk")
-    assert response["total_entropy"] == on_cpu["total_entropy"]
+        if hardware:
+            response = server.simulate(ladder)
+            assert response["backend"] == "gpu"
+            assert response["total_entropy"] == server.simulate(ladder, mode="chunk")["total_entropy"]
+        else:
+            with pytest.raises(IronSimError, match="refused max support 28"):
+                server.simulate(ladder)
+        with pytest.raises(IronSimError, match="refused max support 28"):
+            server.simulate(ladder, mode="cpu")
+        assert server.simulate(ladder, mode="cpu", start=0, count=128)["backend"] == "chunk"
 
 
 def test_wide_gates_need_an_explicit_choice() -> None:

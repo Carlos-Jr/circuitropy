@@ -126,7 +126,7 @@ def resolve_worker_counts(num_chunks: int, requested_workers: int | None) -> tup
     if max_workers < 1:
         raise SystemExit("--max-workers must be a positive integer")
     # Never spawn more workers than there is work for.
-    max_workers = min(max_workers, num_chunks)
+    max_workers = min(max_workers, num_chunks, cores)
     rayon_threads = max(1, cores // max_workers)
     return max_workers, rayon_threads
 
@@ -154,6 +154,7 @@ def run_parallel_chunks(
     # Children inherit a thread budget so the pool does not oversubscribe.
     child_env = dict(os.environ)
     child_env["RAYON_NUM_THREADS"] = str(rayon_threads)
+    child_env["CIRCUIT_SIM_MEMORY_WORKERS"] = str(max_workers)
     print(
         f"Despachando {num_chunks} chunks com até {max_workers} processos "
         f"simultâneos (RAYON_NUM_THREADS={rayon_threads}).",
@@ -206,7 +207,10 @@ def run_parallel_chunks(
             return 1
 
         merge_result = subprocess.run(
-            [str(sim_bin), "merge", *map(str, part_files), "-o", str(merged_output), "--json"],
+            [
+                str(sim_bin), "merge", *map(str, part_files), "--require-complete",
+                "-o", str(merged_output), "--json",
+            ],
             check=True,
             capture_output=True,
             text=True,

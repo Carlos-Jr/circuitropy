@@ -11,8 +11,8 @@ Usage:
   circuit_sim <input.json|.aig|.aag> [-o out.txt] [--no-report] [--json]
               [--mode auto|cpu|full|chunk|gpu] [--start <u64>] [--count <u64>]
               [--block-size <u64>] [--binary <partial.bin>]
-  circuit_sim merge <p1.bin> [p2.bin …] [-o out.txt] [--json]
-  circuit_sim energy <gate_id> <p1.bin> [p2.bin …] [--json]
+  circuit_sim merge <p1.bin> [p2.bin …] [-o out.txt] [--require-complete] [--json]
+  circuit_sim energy <gate_id> <p1.bin> [p2.bin …] [--require-complete] [--json]
   circuit_sim devices
   circuit_sim serve";
 
@@ -45,6 +45,7 @@ pub struct MergeArgs {
     pub partials: Vec<String>,
     pub output: String,
     pub json: bool,
+    pub require_complete: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,6 +53,7 @@ pub struct EnergyArgs {
     pub gate_id: u32,
     pub partials: Vec<String>,
     pub json: bool,
+    pub require_complete: bool,
 }
 
 /// Parse the process arguments, or print what is wrong with them and exit.
@@ -109,11 +111,13 @@ fn parse_merge(mut args: impl Iterator<Item = String>) -> Result<MergeArgs, Stri
         partials: Vec::new(),
         output: String::from("merged.txt"),
         json: false,
+        require_complete: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-o" | "--output" => merge.output = value(&arg, &mut args)?,
             "--json" => merge.json = true,
+            "--require-complete" => merge.require_complete = true,
             _ => merge.partials.push(arg),
         }
     }
@@ -129,10 +133,12 @@ fn parse_energy(mut args: impl Iterator<Item = String>) -> Result<EnergyArgs, St
         gate_id: number("energy <gate_id>", &gate_id)?,
         partials: Vec::new(),
         json: false,
+        require_complete: false,
     };
     for arg in args {
         match arg.as_str() {
             "--json" => energy.json = true,
+            "--require-complete" => energy.require_complete = true,
             _ => energy.partials.push(arg),
         }
     }

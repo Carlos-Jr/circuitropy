@@ -76,6 +76,9 @@ pub fn devices() -> Vec<GpuInfo> {
 /// Runs on the device returned by [`shared`], so only the first call of the
 /// process pays for opening it.
 pub fn simulate_gpu(circuit: &Circuit, start: u64, count: u64) -> Result<Vec<NodeResult>, String> {
+    if let Some(message) = crate::api::chunk_range_error(circuit.pis.len(), start, count) {
+        return Err(message);
+    }
     if let Some(reason) = program::unsupported(circuit) {
         return Err(reason);
     }
@@ -175,7 +178,9 @@ impl GpuSimulator {
         start: u64,
         count: u64,
     ) -> Result<Vec<NodeResult>, String> {
-        assert!(count > 0, "count must be > 0");
+        if let Some(message) = crate::api::chunk_range_error(circuit.pis.len(), start, count) {
+            return Err(message);
+        }
         if circuit.gates.is_empty() {
             return Ok(Vec::new());
         }
@@ -829,5 +834,14 @@ mod tests {
         assert_eq!(got[0].output_joint, vec![3, 1]);
         assert_eq!(got[1].input_joint, vec![2, 0, 1, 1]);
         assert!((crate::stats::total_entropy(&got) - 3.754888).abs() < 1e-6);
+    }
+}
+#[test]
+fn public_gpu_api_rejects_out_of_range_work_before_opening_device() {
+    let (circuit, _) =
+        crate::circuit::parse_circuit(r#"{"file_name":"range","pis":[0,1],"pos":[],"nodes":[]}"#)
+            .unwrap();
+    for (start, count) in [(0, 0), (0, 5), (4, 1)] {
+        assert!(simulate_gpu(&circuit, start, count).is_err());
     }
 }

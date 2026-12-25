@@ -11,6 +11,7 @@ _PLAIN_SIGNAL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
 _ESCAPED_SIGNAL_RE = re.compile(r"\\[^\s]+\Z")
 _BINARY_CONST_RE = re.compile(r"([0-9]+)'[bB]([01xXzZ]+)\Z")
 _ESCAPED_NAME_RE = re.compile(r"\\\S+")
+_MODULE_TOKEN_RE = re.compile(r'\\\S+|"[^"\n]*"|(?<![\w$])(?:endmodule|module)(?![\w$])')
 # A range such as [0:0] or [W:W]: both ends read the same, so it is one bit wide.
 _ONE_BIT_RANGE_RE = re.compile(r"\[\s*([^][:]+?)\s*:\s*\1\s*\]")
 # The final \S catches whatever is not a token, so that it can be reported.
@@ -106,6 +107,15 @@ def parse_verilog(text: str):
     a list of ``(dest, expr)`` pairs.
     """
     text = _strip_comments(text)
+
+    boundaries = [
+        match for match in _MODULE_TOKEN_RE.finditer(text)
+        if match[0] in ("module", "endmodule")
+    ]
+    if boundaries:
+        if [match[0] for match in boundaries] != ["module", "endmodule"]:
+            raise ValueError("Expected one flat Verilog module with a matching endmodule")
+        text = text[boundaries[0].end():boundaries[1].start()]
 
     inputs = _declared(text, "input")
     outputs = _declared(text, "output")

@@ -149,13 +149,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
 def cmd_optimize(args: argparse.Namespace) -> int:
     from .passes import OptimizationContext, Pipeline
 
-    circuit = _load_circuit(args.input)
-
     if args.backend == "abc" and not args.pipeline:
         from .abc_integration import abc_trajectory
 
         report = abc_trajectory(
-            circuit,
+            args.input if Path(args.input).suffix.lower() == ".aig" else _load_circuit(args.input),
             args.script or "balance; rewrite; balance",
             compute_entropy=args.entropy,
             entropy_chunks=args.chunks,
@@ -163,6 +161,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
             gpu=args.gpu,
         )
     else:
+        circuit = _load_circuit(args.input)
         if args.pipeline:
             pipeline, context = Pipeline.from_config_file(args.pipeline)
             context.compute_entropy = context.compute_entropy or args.entropy
@@ -178,7 +177,8 @@ def cmd_optimize(args: argparse.Namespace) -> int:
             )
         report = pipeline.run(circuit, context)
 
-    print(report.format_table())
+    time_label = "import_s" if args.backend == "abc" and not args.pipeline else "time_s"
+    print(report.format_table(time_label=time_label))
     if args.output:
         _write_output(report.final_circuit, args.output)
         print(f"written: {args.output}")
@@ -296,7 +296,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
                             "method": label,
                             "size": metrics["nodes"],
                             "depth": metrics["depth"],
-                            "energy": f"{energy:.6f}",
+                            "energy": energy,
                             "entropy_time_s": f"{entropy_time_s:.3f}",
                             "image_path": image_path,
                         }

@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import threading
+from operator import index
 from pathlib import Path
 
 from ._platform import binary_path, build_hint
@@ -184,17 +185,31 @@ def shared_server() -> IronSimServer:
         return _shared_server
 
 
+def _u32(value, field):
+    try:
+        if isinstance(value, bool):
+            raise TypeError
+        number = index(value)
+    except TypeError as exc:
+        raise ValueError(f"{field} must be an integer") from exc
+    if not 0 <= number <= 0xFFFF_FFFF:
+        raise ValueError(f"{field} must be an unsigned 32-bit integer")
+    return number
+
+
 def _normalize_fanin(fanin):
     """Accept ``[src, ...]`` or ``[(src, out_idx), ...]``; bare ids mean output 0."""
     normalized = []
     for ref in fanin:
-        if isinstance(ref, int):
-            normalized.append([ref, 0])
+        if not isinstance(ref, (list, tuple)):
+            normalized.append([_u32(ref, "fanin source"), 0])
         else:
-            pair = list(ref)
-            if len(pair) == 1:
-                pair.append(0)
-            normalized.append([int(pair[0]), int(pair[1])])
+            if len(ref) not in (1, 2):
+                raise ValueError("fanin must contain a source and optional output index")
+            normalized.append([
+                _u32(ref[0], "fanin source"),
+                _u32(ref[1], "fanin output index") if len(ref) == 2 else 0,
+            ])
     return normalized
 
 
@@ -212,9 +227,12 @@ def _normalize_fanout(fanout):
             invert = list(rest[0]) if rest else []
         if not invert:
             invert = [0] * len(inputs)
-        normalized.append(
-            {"op": op, "input": [int(i) for i in inputs], "invert": [int(v) for v in invert]}
-        )
+        flags = [_u32(v, "invert flag") for v in invert]
+        if any(flag > 1 for flag in flags):
+            raise ValueError("invert flags must be 0 or 1")
+        normalized.append({
+            "op": op, "input": [_u32(i, "fanout input index") for i in inputs], "invert": flags
+        })
     return normalized
 
 
@@ -256,7 +274,11 @@ class IronIncremental:
     def init(self, pis, pos=()):
         """Start an empty session over the given primary inputs."""
         return self._srv.request(
-            {"cmd": "inc_init", "pis": [int(p) for p in pis], "pos": [int(p) for p in pos]}
+            {
+                "cmd": "inc_init",
+                "pis": [_u32(p, "PI") for p in pis],
+                "pos": [_u32(p, "PO") for p in pos],
+            }
         )
 
     def load(self, overview):
@@ -270,7 +292,7 @@ class IronIncremental:
         return self._srv.request(
             {
                 "cmd": "inc_add",
-                "id": int(gate_id),
+                "id": _u32(gate_id, "gate_id"),
                 "fanin": _normalize_fanin(fanin),
                 "fanout": _normalize_fanout(fanout),
             }
@@ -281,7 +303,7 @@ class IronIncremental:
         return self._srv.request(
             {
                 "cmd": "inc_replace",
-                "id": int(gate_id),
+                "id": _u32(gate_id, "gate_id"),
                 "fanin": _normalize_fanin(fanin),
                 "fanout": _normalize_fanout(fanout),
             }
@@ -289,11 +311,11 @@ class IronIncremental:
 
     def remove_gate(self, gate_id):
         """Remove an unused gate (rejected while anything still reads it)."""
-        return self._srv.request({"cmd": "inc_remove", "id": int(gate_id)})
+        return self._srv.request({"cmd": "inc_remove", "id": _u32(gate_id, "gate_id")})
 
     def set_pos(self, pos):
         """Declare the primary outputs, by gate or PI id."""
-        return self._srv.request({"cmd": "inc_set_pos", "pos": [int(p) for p in pos]})
+        return self._srv.request({"cmd": "inc_set_pos", "pos": [_u32(p, "PO") for p in pos]})
 
     # -- queries -----------------------------------------------------------
 
@@ -303,7 +325,7 @@ class IronIncremental:
 
     def energy(self, gate_id) -> float:
         """Energy ``H(inputs) - H(outputs)`` of one gate, in bits."""
-        return float(self._srv.request({"cmd": "inc_energy", "id": int(gate_id)})["energy"])
+        return float(self._srv.request({"cmd": "inc_energy", "id": _u32(gate_id, "gate_id")})["energy"])
 
     def energies(self) -> dict:
         """Energy of every gate, keyed by gate id."""

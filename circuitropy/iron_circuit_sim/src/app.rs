@@ -6,19 +6,15 @@ use std::time::Instant;
 
 use crate::api::{
     max_support_len, open_gpu_during, simulate_with_backend, Backend, SimMode, SimOptions,
-    AUTO_FULL_MAX_SUPPORT,
 };
-use crate::circuit::{load_circuit, Circuit};
+use crate::circuit::load_circuit;
 use crate::cli::{Command, EnergyArgs, MergeArgs, SimArgs};
-use crate::io::partial_bin::{local_energy_from_partials, merge_partials, write_partial_bin};
+use crate::io::partial_bin::{
+    try_local_energy_from_partials, try_merge_partials, write_partial_bin,
+};
 use crate::io::report::write_counts_file;
 use crate::sim::shared::NodeResult;
 use crate::stats::total_entropy;
-
-/// Widest table an automatic mode may sweep on the GPU when the supports are
-/// too large for full mode. Beyond it a run takes minutes to days, which should
-/// be an explicit choice.
-const AUTO_SWEEP_MAX_PIS: usize = 34;
 
 pub fn run(command: Command) {
     match command {
@@ -69,7 +65,7 @@ fn run_sim(args: SimArgs) {
         circuit_hash,
     );
 
-    check_mode(&args, &circuit, max_support).unwrap_or_else(|e| exit_with_cli_error(&e));
+    check_mode(&args).unwrap_or_else(|e| exit_with_cli_error(&e));
 
     let simulation = simulate_with_backend(
         &circuit,
@@ -110,7 +106,7 @@ fn run_sim(args: SimArgs) {
 
 /// Rules that only make sense on the command line, where an option that has no
 /// effect or a run that would never end is most likely a mistake.
-fn check_mode(args: &SimArgs, circuit: &Circuit, max_support: usize) -> Result<(), String> {
+fn check_mode(args: &SimArgs) -> Result<(), String> {
     let window = args.start.is_some() || args.count.is_some();
     let automatic = matches!(args.mode, SimMode::Auto | SimMode::Cpu);
 
@@ -137,30 +133,7 @@ fn check_mode(args: &SimArgs, circuit: &Circuit, max_support: usize) -> Result<(
             }
         }
     }
-    if automatic && !window && max_support > AUTO_FULL_MAX_SUPPORT {
-        let gpu_can_sweep = args.mode == SimMode::Auto
-            && circuit.pis.len() <= AUTO_SWEEP_MAX_PIS
-            && gpu_available(circuit);
-        if !gpu_can_sweep {
-            return Err(format!(
-                "Auto mode refused full simulation because max support {} exceeds the safe threshold {}. Use --mode full to force full simulation, --mode gpu to sweep the table on the video card, or --mode chunk --count <u64> to process slices.",
-                max_support, AUTO_FULL_MAX_SUPPORT
-            ));
-        }
-    }
     Ok(())
-}
-
-#[cfg(feature = "gpu")]
-fn gpu_available(circuit: &Circuit) -> bool {
-    use crate::sim::gpu;
-    gpu::program::unsupported(circuit).is_none()
-        && gpu::shared().is_ok_and(|device| device.info().is_hardware())
-}
-
-#[cfg(not(feature = "gpu"))]
-fn gpu_available(_circuit: &Circuit) -> bool {
-    false
 }
 
 fn elapsed_ms(since: Instant) -> f64 {
@@ -196,14 +169,46 @@ fn run_merge(args: MergeArgs) {
     let t0 = Instant::now();
 
     eprintln!("Merging {} partial files ...", args.partials.len());
-    let merged = merge_partials(&args.partials);
+    let (merged, coverage) = try_merge_partials(&args.partials)
+        .unwrap_or_else(|e| exit_with_cli_error(&format!("merge: {}", e)));
+    if args.require_complete && !coverage.complete {
+        exit_with_cli_error("merge: partials do not cover the entire truth table");
+    }
     write_report(&args.output, merged.n_pis as usize, &merged.results);
-    print_summary(&merged.results, "merge", args.json);
+    eprintln!(
+        "  {} nodes, {} vectors ({} coverage)",
+        merged.results.len(),
+        coverage.total_vectors,
+        if coverage.complete {
+            "complete"
+        } else {
+            "partial"
+        }
+    );
+    if args.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "total_entropy": total_entropy(&merged.results),
+                "n_nodes": merged.results.len(),
+                "backend": "merge",
+                "circuit_hash": format!("{:#018x}", coverage.circuit_hash),
+                "coverage": coverage,
+            })
+        );
+    } else {
+        print_summary(&merged.results, "merge", false);
+    }
     eprintln!("Merge done in {:.3}ms", elapsed_ms(t0));
 }
 
 fn run_energy(args: EnergyArgs) {
-    let Some(local) = local_energy_from_partials(&args.partials, args.gate_id) else {
+    let (local, coverage) = try_local_energy_from_partials(&args.partials, args.gate_id)
+        .unwrap_or_else(|e| exit_with_cli_error(&format!("energy: {}", e)));
+    if args.require_complete && !coverage.complete {
+        exit_with_cli_error("energy: partials do not cover the entire truth table");
+    }
+    let Some(local) = local else {
         eprintln!("energy: gate_id {} not found in partial files", args.gate_id);
         std::process::exit(2);
     };
@@ -219,6 +224,7 @@ fn run_energy(args: EnergyArgs) {
             "energy": local.energy,
             "circuit_hash": format!("{:#018x}", local.circuit_hash),
             "n_pis": local.n_pis,
+            "coverage": coverage,
         });
         println!("{}", payload);
     } else {
@@ -226,6 +232,7 @@ fn run_energy(args: EnergyArgs) {
         println!("n_inputs = {}", local.n_inputs);
         println!("n_outputs = {}", local.n_outputs);
         println!("total = {}", local.total);
+        println!("complete_coverage = {}", coverage.complete);
         println!("input_entropy = {:.12} bits", local.input_entropy);
         println!("output_entropy = {:.12} bits", local.output_entropy);
         println!("energy = {:.12} bits", local.energy);

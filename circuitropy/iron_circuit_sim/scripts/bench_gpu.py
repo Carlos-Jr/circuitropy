@@ -6,8 +6,8 @@ Uso:
 Comportamento:
     1. Garante que exista um build release de circuit_sim, a menos que SIM_BIN esteja definido.
     2. Roda a mesma faixa da tabela-verdade em cada modo pedido (gpu, chunk, full).
-    3. Compara os relatórios de contagens byte a byte: o modo GPU só é considerado
-       válido se produzir exatamente o mesmo arquivo que a CPU.
+    3. Compara as distribuições de cada repetição por porta. O modo full pode
+       usar totais diferentes porque enumera o suporte local de cada porta.
     4. Imprime uma tabela com o tempo de cada modo e o speedup em relação ao chunk.
 
 O tempo reportado é o de compute (o que o simulador imprime), não o do processo
@@ -20,7 +20,6 @@ varreduras curtas.
 from __future__ import annotations
 
 import argparse
-import filecmp
 import json
 import os
 import re
@@ -125,6 +124,28 @@ def run_once(
     }
 
 
+def same_distributions(reference: Path, candidate: Path) -> bool:
+    want = json.loads(reference.read_bytes())
+    got = json.loads(candidate.read_bytes())
+    if want["pis"] != got["pis"] or len(want["nodes"]) != len(got["nodes"]):
+        return False
+    for a, b in zip(want["nodes"], got["nodes"], strict=True):
+        if any(a[key] != b[key] for key in ("gate", "n_inputs", "n_outputs")):
+            return False
+        for key in ("input_patterns_count", "output_patterns_count"):
+            x, y = a[key], b[key]
+            if (
+                len(x) != len(y)
+                or a["total"] <= 0
+                or b["total"] <= 0
+                or sum(x) != a["total"]
+                or sum(y) != b["total"]
+                or any(p * b["total"] != q * a["total"] for p, q in zip(x, y, strict=True))
+            ):
+                return False
+    return True
+
+
 def main() -> int:
     args = parse_args()
     json_path = Path(args.json_path).expanduser().resolve()
@@ -135,11 +156,19 @@ def main() -> int:
     unknown = [m for m in modes if m not in ALL_MODES]
     if unknown:
         raise SystemExit(f"Unknown mode(s): {', '.join(unknown)}")
+    if not modes or args.repeat < 1:
+        raise SystemExit("Provide at least one mode and a positive --repeat")
+    modes = list(dict.fromkeys(modes))
 
+    meta = load_metadata(json_path)
+    full_count = 1 << meta["pis"]
+    count = args.count if args.count is not None else full_count - args.start
+    if args.start < 0 or count <= 0 or args.start + count > full_count:
+        raise SystemExit("The sweep window must be nonempty and inside the truth table")
+    if "full" in modes and (args.start != 0 or count != full_count):
+        raise SystemExit("Mode full can only be compared on the complete truth table")
     repo_root = Path(__file__).resolve().parent.parent
     sim_bin = build_or_find_binary(repo_root)
-    meta = load_metadata(json_path)
-    count = args.count if args.count is not None else 1 << meta["pis"]
 
     print(
         f"{json_path.name}: {meta['pis']} PIs, {meta['gates']} gates, "
@@ -148,32 +177,26 @@ def main() -> int:
     )
 
     results: dict[str, Run] = {}
-    reports: dict[str, Path] = {}
     with tempfile.TemporaryDirectory(prefix="circuit_sim_bench.") as tmp:
+        reference = Path(tmp) / "reference.txt"
+        candidate = Path(tmp) / "candidate.txt"
         for mode in modes:
-            out = Path(tmp) / f"counts_{mode}.txt"
             best: Run | None = None
-            for _ in range(max(1, args.repeat)):
-                run = run_once(sim_bin, json_path, mode, args.start, args.count, out)
+            for repeat in range(1, args.repeat + 1):
+                # With a nonzero start, the CLI requires the length of the
+                # suffix explicitly. Leave the default for a whole sweep.
+                window_count = count if args.start or args.count is not None else None
+                run = run_once(sim_bin, json_path, mode, args.start, window_count, candidate)
+                if not reference.exists():
+                    candidate.replace(reference)
+                elif not same_distributions(reference, candidate):
+                    print(f"{mode}, run {repeat}: state-count distributions DIFFER", file=sys.stderr)
+                    return 1
                 if best is None or run["compute_ms"] < best["compute_ms"]:
                     best = run
             assert best is not None
             results[mode] = best
-            reports[mode] = out
             print(f"  {mode}: {best['compute_ms']:.3f}ms", file=sys.stderr)
-
-        # Identical counts are the whole point: a faster wrong answer is no answer.
-        # Full mode counts over each node's local support, so its totals differ by
-        # construction and it is only compared when it is the sole CPU reference.
-        comparable = [m for m in modes if m != "full"]
-        agreement = "n/a"
-        if len(comparable) > 1:
-            base = comparable[0]
-            same = all(
-                filecmp.cmp(reports[base], reports[m], shallow=False)
-                for m in comparable[1:]
-            )
-            agreement = "identical" if same else "DIFFERENT"
 
         chunk = results.get("chunk")
         baseline = chunk["compute_ms"] if chunk else None
@@ -191,9 +214,8 @@ def main() -> int:
                 f"{mode:<8}{r['compute_ms']:>14.3f}{kernel:>14}{speed:>10}  {r['entropy']}"
             )
         print()
-        print(f"state-count reports across {', '.join(comparable)}: {agreement}")
-        if agreement == "DIFFERENT":
-            return 1
+        agreement = "identical" if len(modes) * args.repeat > 1 else "n/a"
+        print(f"state-count distributions across {', '.join(modes)}: {agreement}")
     return 0
 
 

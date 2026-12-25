@@ -171,9 +171,23 @@ def test_a_circuit_named_after_a_keyword_can_be_read_back(tmp_path: Path) -> Non
     assert len(Circuitropy(str(exported)).pi) == len(circuit.pi)
 
 
-def test_ascii_aiger_is_refused_with_an_explanation(capsys: pytest.CaptureFixture) -> None:
-    assert cli_main(["analyze", "tests/fixtures/half_adder.aag"]) == 1
-    assert "aigtoaig" in capsys.readouterr().err
+def test_ascii_aiger_is_measured_without_abc(
+    capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CIRCUITROPY_ABC_BIN", "/nonexistent/abc")
+    assert cli_main(["analyze", "tests/fixtures/half_adder.aag", "--no-gpu"]) == 0
+    assert "entropy: 2.877444 bits" in capsys.readouterr().out
+
+
+def test_independent_verilog_modules_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "multimodule.v"
+    path.write_text(
+        "module one(input a,b, output y); assign y = a & b; endmodule\n"
+        "module two(input c,d, output z); assign z = c ^ d; endmodule\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="one flat Verilog module"):
+        Circuitropy(str(path))
 
 
 @pytest.mark.skipif(not abc_available(), reason="ABC not installed")

@@ -6,8 +6,8 @@ command. It replaces the old root scripts `run_tests.py` (now
 `circuitropy analyze <file> -o <file>.json`).
 
 Inputs may be Verilog netlists (`.v`/`.sv`), Circuitropy JSON circuit documents
-(`.json`, any known schema version) or, when ABC is installed, binary AIGER
-netlists (`.aig`).
+(`.json`, any known schema version) or combinational AIGER netlists
+(`.aig` or `.aag`). Analysis reads AIGER through the simulator's native parser.
 
 ## Entropy options
 

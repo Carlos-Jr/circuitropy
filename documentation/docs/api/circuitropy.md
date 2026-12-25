@@ -91,8 +91,9 @@ spawn and no temporary files. `chunks` and `parallel_chunks` only apply when the
 run is split into processes instead: with `save_entropy=True`, or with
 `CIRCUITROPY_NO_SERVER=1` in the environment.
 
-Pass `save_entropy=True` to keep binary partials for later local gate queries,
-in `entropy_dir` or in a temporary directory:
+Pass `save_entropy=True` to keep binary partials for later local gate
+queries. Each run gets a subdirectory under `entropy_dir` if specified.
+Otherwise the circuit object keeps a temporary directory alive for the run:
 
 ```python
 tb.update_entropy(chunks=2, save_entropy=True)

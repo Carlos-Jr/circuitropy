@@ -7,13 +7,15 @@ use crate::host_memory;
 use crate::sim::chunk::{
     effective_block_size, input_histogram_bytes, output_histogram_bytes, simulate_schedule,
 };
-use crate::sim::full::process_circuit;
+use crate::sim::full::{peak_truth_table_bytes, process_circuit};
 use crate::sim::schedule::Schedule;
-use crate::sim::shared::NodeResult;
+use crate::sim::shared::{joint_count_scratch_bytes, NodeResult};
 
 /// Automatic modes run full simulation only up to this local support; beyond it
 /// a 2^support truth table per signal stops being obviously safe.
 pub const AUTO_FULL_MAX_SUPPORT: usize = 25;
+#[cfg(feature = "gpu")]
+const AUTO_SWEEP_MAX_PIS: usize = 34;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimMode {
@@ -125,7 +127,7 @@ pub fn simulate_with_backend(circuit: &Circuit, opts: &SimOptions) -> Result<Sim
 fn run_full(circuit: &Circuit, opts: &SimOptions) -> Result<Simulation, String> {
     let max_support = max_support_len(circuit);
     ensure_full_mode_supported(max_support)?;
-    enforce_full_memory_budget(circuit, max_support, opts.enforce_memory)?;
+    enforce_full_memory_budget(circuit, opts.enforce_memory)?;
     Ok(Simulation {
         results: process_circuit(circuit),
         backend: Backend::Full,
@@ -204,9 +206,28 @@ const GPU_SPEEDUP: f64 = 3.0;
 /// never precision.
 fn run_cheapest(circuit: &Circuit, opts: &SimOptions) -> Result<Simulation, String> {
     let partial = opts.start.is_some() || opts.count.is_some();
-    let full_allowed = !partial
-        && opts.block_size.is_none()
-        && max_support_len(circuit) <= AUTO_FULL_MAX_SUPPORT;
+    let max_support = max_support_len(circuit);
+    if !partial && opts.block_size.is_none() && max_support > AUTO_FULL_MAX_SUPPORT {
+        // A support this large makes full mode expensive. Require an explicit
+        // choice before sweeping the whole table on the CPU.
+        #[cfg(feature = "gpu")]
+        if opts.mode == SimMode::Auto
+            && circuit.pis.len() <= AUTO_SWEEP_MAX_PIS
+            && crate::sim::gpu::program::unsupported(circuit).is_none()
+            && crate::sim::gpu::shared().is_ok_and(|device| device.info().is_hardware())
+        {
+            return run_gpu(circuit, opts);
+        }
+        return Err(format!(
+            concat!(
+                "Automatic simulation refused max support {} (limit {}). ",
+                "Use mode full, gpu, or chunk explicitly, or provide a sweep range."
+            ),
+            max_support, AUTO_FULL_MAX_SUPPORT,
+        ));
+    }
+    let full_allowed =
+        !partial && opts.block_size.is_none() && max_support <= AUTO_FULL_MAX_SUPPORT;
     let sweep = resolve_range(circuit, opts);
     let sweep_cost = match &sweep {
         Ok((_, count)) => circuit.gates.len() as f64 * *count as f64,
@@ -338,21 +359,15 @@ pub fn max_support_len(circuit: &Circuit) -> usize {
 /// generator wraps around, so out-of-range vectors would silently repeat
 /// patterns and corrupt the counts.
 pub fn chunk_range_error(n_pis: usize, start: u64, count: u64) -> Option<String> {
-    if n_pis >= 64 {
-        // 2^64 does not fit in u64. Any [start, start+count) that does not
-        // overflow u64 lies inside the table; start+count == 2^64 wraps to 0
-        // and is also valid (the range ends exactly at the table end).
-        if start.checked_add(count).is_none() && start.wrapping_add(count) != 0 {
-            return Some(format!(
-                "chunk range [{}, {}+{}) overflows the truth table for {} PIs",
-                start, start, count, n_pis
-            ));
-        }
-        return None;
+    if n_pis > 64 {
+        return Some(format!("sweeps support at most 64 PIs; found {}", n_pis));
+    }
+    if count == 0 {
+        return Some(String::from("count must be greater than zero"));
     }
 
-    let total = 1u64 << n_pis;
-    if start >= total || count > total - start {
+    let total = 1u128 << n_pis;
+    if u128::from(start) + u128::from(count) > total {
         return Some(format!(
             "chunk range [{}, {}+{}) exceeds the truth table for {} PIs (2^{} = {} vectors); patterns would repeat and be counted multiple times",
             start, start, count, n_pis, n_pis, total
@@ -382,23 +397,15 @@ pub fn ensure_full_mode_supported(max_support: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Full mode materializes a truth table of 2^max_support bits per live signal.
-/// Estimate the peak as live signals × bytes per table, plus the histograms.
-fn enforce_full_memory_budget(
-    circuit: &Circuit,
-    max_support: usize,
-    enforce_memory: bool,
-) -> Result<(), String> {
-    let live_tables = Schedule::new(circuit).n_slots;
-    let bytes_per_table = (1u128 << max_support).div_ceil(8);
+fn enforce_full_memory_budget(circuit: &Circuit, enforce_memory: bool) -> Result<(), String> {
+    let table_bytes = peak_truth_table_bytes(circuit);
     let histogram_bytes = input_histogram_bytes(circuit) + output_histogram_bytes(circuit);
-    let estimated_bytes = u128::from(live_tables) * bytes_per_table + histogram_bytes;
+    let estimated_bytes = table_bytes + histogram_bytes;
 
     eprintln!(
-        "  Estimated full-mode peak memory: {} ({} live truth tables × 2^{} bits + histograms)",
+        "  Estimated full-mode peak memory: {} ({} for truth tables and scratch)",
         format_bytes(estimated_bytes),
-        live_tables,
-        max_support
+        format_bytes(table_bytes)
     );
     enforce_memory_budget(estimated_bytes, enforce_memory, |_| {
         String::from("Use chunk mode to process the truth table in slices.")
@@ -417,18 +424,26 @@ fn enforce_chunk_memory_budget(
     let threads = rayon::current_num_threads();
     let in_hist_bytes = input_histogram_bytes(circuit);
     let out_hist_bytes = output_histogram_bytes(circuit);
-    let estimated_bytes = threads as u128
-        * (live_signals as u128 * u128::from(block_words) * 8 + in_hist_bytes)
-        + out_hist_bytes;
+    let scratch_bytes = circuit
+        .gates
+        .values()
+        .map(|gate| joint_count_scratch_bytes(gate.input_map.len()))
+        .max()
+        .unwrap_or(0);
+    let worker_fixed_bytes = in_hist_bytes + scratch_bytes;
+    let worker_peak =
+        threads as u128 * (live_signals as u128 * u128::from(block_words) * 8 + worker_fixed_bytes);
+    let result_peak = 2 * in_hist_bytes + out_hist_bytes;
+    let estimated_bytes = worker_peak.max(result_peak);
     eprintln!(
-        "  Estimated peak memory: {} ({} threads × ({} live vectors × {} words/block + input histograms) + final output histograms); independent of total count",
+        "  Estimated peak memory: {} ({} threads, {} live vectors, {} words/block, histograms and scratch)",
         format_bytes(estimated_bytes),
         threads,
         live_signals,
         block_words
     );
     enforce_memory_budget(estimated_bytes, enforce_memory, |available| {
-        match suggested_max_block(live_signals, threads, in_hist_bytes, out_hist_bytes, available) {
+        match suggested_max_block(live_signals, threads, worker_fixed_bytes, result_peak, available) {
             Some(block) => format!(
                 "The largest power-of-two block size that fits is {}.",
                 block
@@ -454,6 +469,12 @@ fn enforce_memory_budget(
     let Some(available) = host_memory::available_bytes() else {
         return Ok(());
     };
+    // Chunk dispatchers divide the host budget among simultaneous workers.
+    let workers = std::env::var("CIRCUIT_SIM_MEMORY_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<std::num::NonZeroU64>().ok())
+        .map_or(1, std::num::NonZeroU64::get);
+    let available = available / workers;
     if estimated_bytes <= u128::from(available) {
         return Ok(());
     }
@@ -480,15 +501,14 @@ fn enforce_memory_budget(
 fn suggested_max_block(
     peak_vectors: usize,
     threads: usize,
-    in_hist_bytes: u128,
-    out_hist_bytes: u128,
+    worker_fixed_bytes: u128,
+    result_peak: u128,
     available_bytes: u64,
 ) -> Option<u64> {
-    if peak_vectors == 0 || threads == 0 {
+    if peak_vectors == 0 || threads == 0 || result_peak > u128::from(available_bytes) {
         return None;
     }
-    let budget = (available_bytes as u128)
-        .checked_sub(in_hist_bytes * threads as u128 + out_hist_bytes)?;
+    let budget = (available_bytes as u128).checked_sub(worker_fixed_bytes * threads as u128)?;
     let max_vectors =
         (budget * 8 / (peak_vectors as u128 * threads as u128)).min(u64::MAX as u128) as u64;
     if max_vectors < 64 {

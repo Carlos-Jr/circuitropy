@@ -266,9 +266,9 @@ class PipelineReport:
             for result in self.results
         ]
 
-    def format_table(self) -> str:
+    def format_table(self, *, time_label: str = "time_s") -> str:
         """Fixed-width text table with one line per step."""
-        header = f"{'step':<28} {'nodes':>8} {'depth':>7} {'entropy':>12} {'time_s':>8}"
+        header = f"{'step':<28} {'nodes':>8} {'depth':>7} {'entropy':>12} {time_label:>8}"
         lines = [header, "-" * len(header)]
         for result in self.results:
             entropy = f"{result.entropy:.4f}" if result.entropy is not None else "-"

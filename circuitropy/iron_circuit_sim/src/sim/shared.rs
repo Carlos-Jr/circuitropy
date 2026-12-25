@@ -241,6 +241,14 @@ fn majority_words(inputs: &[(&[u64], bool)], out: &mut [u64]) {
 /// [`add_tree_joint_counts`] until the number of subsets catches up.
 const MAX_SUBSET_SIGNALS: usize = 4;
 
+pub(crate) fn joint_count_scratch_bytes(signals: usize) -> u128 {
+    if signals <= MAX_SUBSET_SIGNALS {
+        0
+    } else {
+        (1u128 << signals) * 16
+    }
+}
+
 /// Compute the joint distribution of a set of signal word-vectors.
 ///
 /// Returns a vector of 2^n counts, where n = signals.len().

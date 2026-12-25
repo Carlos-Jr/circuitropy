@@ -349,6 +349,12 @@ pub fn parse_circuit(data: &str) -> Result<(Circuit, u64), String> {
         for (fo_idx, fo) in n.fanout.into_iter().enumerate() {
             let op = Op::parse(&fo.op)
                 .map_err(|e| format!("Node {}: {} in fanout[{}]", n.id, e, fo_idx))?;
+            ensure!(
+                fo.invert.iter().all(|&v| v <= 1),
+                "Node {} fanout[{}]: invert flags must be 0 or 1",
+                n.id,
+                fo_idx
+            );
 
             fanout.push(FanoutEntry {
                 input_indices: fo.input,
@@ -417,6 +423,11 @@ pub(crate) fn validate_gate_shape(
     n_fanin: usize,
     fanout: &[FanoutEntry],
 ) -> Result<(), String> {
+    ensure!(
+        !fanout.is_empty(),
+        "Node {}: fanout must have at least one output",
+        id
+    );
     for (count, what, joint) in [
         (n_fanin, "fanins", "input"),
         (fanout.len(), "fanout outputs", "output"),
@@ -594,7 +605,10 @@ fn looks_like_legacy_schema(data: &str) -> bool {
 }
 
 pub(crate) fn fnv1a_hash(data: &[u8]) -> u64 {
-    let mut h = 14695981039346656037u64;
+    fnv1a_extend(14695981039346656037, data)
+}
+
+pub(crate) fn fnv1a_extend(mut h: u64, data: &[u8]) -> u64 {
     for &b in data {
         h ^= b as u64;
         h = h.wrapping_mul(1099511628211);

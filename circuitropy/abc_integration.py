@@ -171,9 +171,17 @@ def _load_result(path: Path, file_name: str) -> Circuitropy:
 
 
 def read_aiger(path: str | os.PathLike[str]) -> Circuitropy:
-    """Import a binary AIGER netlist (``.aig``) by having ABC rewrite it as Verilog."""
+    """Import an ASCII or binary AIGER netlist through the simulator's parser."""
+    from .circuitropy import Circuitropy
+    from .iron_server import IronSimServer, shared_server
 
-    return run_abc(path, "strash")
+    request = {"cmd": "overview", "circuit_file": str(Path(path).resolve())}
+    if os.environ.get("CIRCUITROPY_NO_SERVER"):
+        with IronSimServer() as server:
+            response = server.request(request)
+    else:
+        response = shared_server().request(request)
+    return Circuitropy.from_json(response["circuit"])
 
 
 def run_abc(circuit: CircuitLike, script: str) -> Circuitropy:
@@ -210,10 +218,11 @@ def abc_trajectory(
     computed when ``compute_entropy=True`` (each measurement runs the bundled
     Rust simulator), with ``entropy_chunks``, ``parallel_chunks`` and ``gpu``
     passed on to :meth:`Circuitropy.update_entropy`.
+    Each step's ``elapsed_s`` measures the reimport of its netlist.
 
     ``circuit`` is a :class:`Circuitropy` instance or a file, as in
-    :func:`run_abc`. An AIGER file is measured as ABC writes it out right after
-    reading it.
+    :func:`run_abc`. The original binary AIGER graph is measured through the
+    native importer before comparing it with the networks produced by ABC.
     """
 
     steps = _script_steps(script)
@@ -229,14 +238,15 @@ def abc_trajectory(
         read_command, file_name = _materialize_input(circuit, work_dir)
 
         commands = [read_command]
-        if read_command.startswith("read_aiger"):
-            commands.append("write_verilog circuit.v")
         commands.append("strash")
         for index, step in enumerate(steps):
             commands += [step, f"write_verilog step_{index}.v"]
         _run_abc_commands(commands, work_dir)
 
-        if isinstance(circuit, (str, os.PathLike)):
+        if read_command.startswith("read_aiger"):
+            original = read_aiger(work_dir / "circuit.aig")
+            original.file_name = file_name
+        elif isinstance(circuit, (str, os.PathLike)):
             original = _load_result(work_dir / "circuit.v", file_name)
         else:
             original = circuit

@@ -8,10 +8,57 @@ use std::collections::HashMap;
 
 use crate::circuit::Circuit;
 use crate::sim::shared::{
-    compute_joint_counts, eval_output_words, mask_last_word, num_words, NodeResult,
-    STANDARD_PI_WORDS,
+    compute_joint_counts, eval_output_words, joint_count_scratch_bytes, mask_last_word, num_words,
+    NodeResult, STANDARD_PI_WORDS,
 };
 use crate::sim::schedule::{last_read, pending_reads};
+
+/// Bound the concurrent allocations while calculating each level. Outputs
+/// are retained until the entire level finishes, including outputs with
+/// no downstream consumers.
+pub(crate) fn peak_truth_table_bytes(circuit: &Circuit) -> u128 {
+    let mut pending = pending_reads(circuit);
+    let table_bytes = |k: usize| (1u128 << k).div_ceil(64) * 8;
+    let output_bytes = |id| {
+        let gate = &circuit.gates[&id];
+        table_bytes(gate.support.len()) * gate.fanout.len() as u128
+    };
+    let threads = rayon::current_num_threads();
+    let mut stored = 0;
+    let mut peak = 0;
+    for level in circuit.levels.values() {
+        let mut scratch = Vec::with_capacity(level.len());
+        for &id in level {
+            let gate = &circuit.gates[&id];
+            stored += output_bytes(id);
+            let owned_fanins = gate
+                .fanin
+                .iter()
+                .filter(|(source, _)| {
+                    circuit.pi_set.contains(source) || circuit.gates[source].support != gate.support
+                })
+                .count();
+            let fanin_bytes = (owned_fanins + usize::from(owned_fanins > 0)) as u128
+                * table_bytes(gate.support.len());
+            scratch.push(fanin_bytes + joint_count_scratch_bytes(gate.input_map.len()));
+        }
+        scratch.sort_unstable_by(|a, b| b.cmp(a));
+        peak = peak.max(stored + scratch.into_iter().take(threads).sum::<u128>());
+        for &id in level {
+            for source in circuit.gates[&id]
+                .fanin
+                .iter()
+                .map(|&(source, _)| source)
+                .chain([id])
+            {
+                if last_read(&mut pending, source) {
+                    stored -= output_bytes(source);
+                }
+            }
+        }
+    }
+    peak
+}
 
 #[inline]
 fn truth_table_bits(k: usize) -> usize {

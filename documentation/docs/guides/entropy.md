@@ -1,16 +1,27 @@
 # Shannon Entropy
 
-`update_entropy()` simulates the circuit and computes total entropy in bits. The
-value represents the sum of information discarded by the logic gates:
+`update_entropy()` simulates the circuit and sums the local information losses
+in bits over all nodes, including nodes that do not feed a primary output.
+A complete simulation gives equal weight to every input assignment.
 
 ```text
 H_total = sum_gates [H(inputs) - H(output)]
 ```
 
 For a two-input gate, this is `H(A, B) - H(Y)`, where `H(A, B)` is the joint
-entropy of the gate inputs and `H(Y)` is the entropy of the output. The value
-maps to the minimum thermodynamic energy dissipation through Landauer's
-principle, `kT ln 2` per bit erased.
+entropy of the gate inputs and `H(Y)` is the entropy of the output. For a
+multi-output node, use the joint entropy of its outputs.
+
+The sum depends on the representation. With two independent uniform inputs,
+separate AND and XOR gates sum to about 2.189 bits. A single node with both
+outputs loses 0.5 bit, because the outputs are correlated. Computing the
+information loss of the Boolean function requires the joint distribution of
+its primary outputs.
+
+In an isothermal erasure model, multiply the relevant information loss by
+`k_B T ln(2)` to obtain the Landauer contribution in joules, with temperature
+`T` in kelvin. Specify which information is retained or erased and what
+correlations the physical implementation can use.
 
 The result is also stored in `tb.entropy`.
 
@@ -208,10 +219,11 @@ which keeps one partial file per chunk, and with `CIRCUITROPY_NO_SERVER=1` in
 the environment, which runs every simulation in processes of its own instead of
 on the server.
 
-Chunks are dispatched in successive batches of `parallel_chunks` and merged
-automatically. Each one may run on the video card or on the CPU, and the partial
-files are the same either way. Temporary files are deleted unless
-`save_entropy=True`.
+Up to `parallel_chunks` processes run at once, capped by the CPU count. The
+merge checks the coverage and sums integer counts before applying Shannon
+entropy. With `save_entropy=True`, each run gets its own folder under
+`entropy_dir` and a manifest written after the merge succeeds.
+`energy_in()` verifies that the circuit and saved run still match.
 
 ```python
 tb.update_entropy(chunks=4, parallel_chunks=2, save_entropy=True)
@@ -230,4 +242,5 @@ choice: pass a number of chunks, or `gpu=True`.
 
 For batch measurements, use `circuitropy batch`. It stores `entropy_time_s`, which
 measures only the time spent inside `update_entropy()` for each circuit/method
-pair.
+pair. The CSV's `energy` column is the sum of local losses in bits, written
+at floating-point precision.

@@ -8,15 +8,17 @@ runs them, so the results do not depend on the choice.
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from ._platform import build_hint
 from .entropy_state import clear_saved_entropy
 from .generate_overview import _state_overview
-from .iron_server import _BINARY, IronSimError, shared_server
+from .iron_server import _BINARY, IronSimError, IronSimServer, _u32, shared_server
 
 # Gates with support > this threshold are expensive in full mode (2^k truth tables)
 # and should be simulated with chunk mode instead.
@@ -97,62 +99,54 @@ def _run_chunks(
     parallel_chunks: int,
     partials_dir: Path,
     mode: str,
-) -> tuple[float, list[str]]:
+) -> tuple[dict[str, Any], list[str]]:
     """Simulate every chunk of ``plan`` in its own process and merge the partials.
 
-    Returns the total entropy and the partial files, which stay in
+    Returns the merge result and the partial files, which stay in
     ``partials_dir`` together with the merged report.
     """
     bin_files = [str(partials_dir / f"chunk_{chunk_idx}.bin") for chunk_idx, _, _ in plan]
-    failures: list[str] = []
 
     # Each simulator process parallelizes internally with rayon, so concurrent
     # processes must share the core budget or they oversubscribe the machine
     # (parallel_chunks x all cores).
     cores = os.cpu_count() or 1
-    concurrent = min(parallel_chunks, len(plan))
-    child_env = {**os.environ, "RAYON_NUM_THREADS": str(max(1, cores // concurrent))}
+    concurrent = min(parallel_chunks, len(plan), cores)
+    child_env = {
+        **os.environ,
+        "RAYON_NUM_THREADS": str(cores // concurrent),
+        "CIRCUIT_SIM_MEMORY_WORKERS": str(concurrent),
+    }
 
-    for batch_start in range(0, len(plan), parallel_chunks):
-        processes = [
-            (
-                chunk_idx,
-                subprocess.Popen(
-                    [
-                        str(_BINARY),
-                        json_path,
-                        "--mode",
-                        mode,
-                        "--start",
-                        str(start),
-                        "--count",
-                        str(count),
-                        "--binary",
-                        bin_files[chunk_idx],
-                        "--no-report",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    env=child_env,
-                ),
-            )
-            for chunk_idx, start, count in plan[batch_start : batch_start + parallel_chunks]
-        ]
+    def run_one(task: tuple[int, int, int]) -> str | None:
+        chunk_idx, start, count = task
+        proc = subprocess.run(
+            [
+                str(_BINARY), json_path, "--mode", mode, "--start", str(start),
+                "--count", str(count), "--binary", bin_files[chunk_idx], "--no-report",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            env=child_env,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return f"chunk {chunk_idx} failed with exit code {proc.returncode}:\n{proc.stdout}"
+        return None
 
-        for chunk_idx, proc in processes:
-            output, _ = proc.communicate()
-            if proc.returncode != 0:
-                failures.append(
-                    f"chunk {chunk_idx} failed with exit code {proc.returncode}:\n{output}"
-                )
-
+    with ThreadPoolExecutor(max_workers=concurrent) as executor:
+        failures = [error for error in executor.map(run_one, plan) if error is not None]
     if failures:
         raise IronSimError("\n\n".join(failures))
 
-    merged = _run_json("merge", *bin_files, "-o", str(partials_dir / "merged.txt"))
-    return float(merged["total_entropy"]), bin_files
+    merged = _run_json(
+        "merge", *bin_files, "--require-complete", "-o", str(partials_dir / "merged.txt")
+    )
+    if merged["coverage"]["ranges"] != [[start, count] for _, start, count in plan]:
+        raise IronSimError("Merged partials do not match the requested chunk plan")
+    return merged, bin_files
 
 
 def update_entropy(
@@ -174,11 +168,9 @@ def update_entropy(
         ``gpu=True``: such a sweep is long enough to deserve a deliberate choice.
     parallel_chunks : int
         Number of chunks that can be executed simultaneously (default: 2).
-        Must be a positive integer. Chunks are dispatched in successive
-        batches of this size until all ``chunks`` have been processed.
-        Concurrent processes split the CPU cores between them
-        (``RAYON_NUM_THREADS = cores // parallel_chunks``), so the machine
-        is never oversubscribed regardless of this value.
+        Must be a positive integer. The number of simultaneous processes is
+        also capped by the detected CPU count. Those processes share the
+        CPU thread budget.
 
         ``chunks`` and ``parallel_chunks`` only shape execution with
         ``save_entropy=True`` or ``CIRCUITROPY_NO_SERVER=1`` in the
@@ -190,7 +182,8 @@ def update_entropy(
         ``energy_in(gate_id)`` can query local entropy later. This requires
         ``chunks``; ``energy_in`` never runs a new simulation automatically.
     entropy_dir : str | os.PathLike | None
-        Optional directory for saved partial files. When omitted and
+        Optional parent directory for saved partial files. Each run gets its
+        own subdirectory. When omitted and
         ``save_entropy=True``, a temporary directory is kept alive by this
         object.
     gpu : bool | None
@@ -208,8 +201,10 @@ def update_entropy(
     float
         Total circuit entropy in bits (also stored in self.entropy).
     """
-    if not isinstance(parallel_chunks, int) or parallel_chunks <= 0:
+    if type(parallel_chunks) is not int or parallel_chunks <= 0:
         raise ValueError("parallel_chunks must be a positive integer")
+    if chunks is not None and (type(chunks) is not int or chunks <= 0):
+        raise ValueError("chunks must be a positive integer or None")
     if save_entropy and chunks is None:
         raise ValueError(
             "save_entropy=True requires chunk mode. "
@@ -231,12 +226,11 @@ def update_entropy(
         )
 
     circuit_json = _state_overview(self)
-    clear_saved_entropy(self)
-
     # Fast path: no partial files needed, so run on the persistent server
     # (no process spawn, no temp file, no text report).
     if not save_entropy and not os.environ.get("CIRCUITROPY_NO_SERVER"):
         response = shared_server().simulate(circuit_json, mode=_server_mode(gpu))
+        clear_saved_entropy(self)
         self.entropy = float(response["total_entropy"])
         return self.entropy
 
@@ -247,6 +241,7 @@ def update_entropy(
 
         if chunks is None:
             result = _run_json(json_path, "--mode", _server_mode(gpu), "--no-report")
+            clear_saved_entropy(self)
             self.entropy = float(result["total_entropy"])
             return self.entropy
 
@@ -258,30 +253,51 @@ def update_entropy(
             kept_dir = tempfile.TemporaryDirectory(prefix="circuitropy_entropy_")
             partials_dir = Path(kept_dir.name)
         else:
-            partials_dir = Path(entropy_dir)
-            partials_dir.mkdir(parents=True, exist_ok=True)
+            parent = Path(entropy_dir).resolve()
+            parent.mkdir(parents=True, exist_ok=True)
+            partials_dir = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
 
         # Partials hold counts over the global table, which full mode does not
         # produce: on the CPU they always come from chunk mode.
         mode = "chunk" if gpu is False else _server_mode(gpu)
-        self.entropy, partials = _run_chunks(
-            json_path, plan, parallel_chunks, partials_dir, mode
-        )
+        metadata = None
+        try:
+            merged, partials = _run_chunks(json_path, plan, parallel_chunks, partials_dir, mode)
+            if save_entropy:
+                with open(json_path, encoding="utf-8") as handle:
+                    simulated_circuit = json.load(handle)
+                metadata = {
+                    "paths": partials,
+                    "chunks": chunks,
+                    "parallel_chunks": parallel_chunks,
+                    "circuit_id": _circuit_identifier(simulated_circuit),
+                    "circuit_hash": merged["circuit_hash"],
+                    "coverage": merged["coverage"],
+                    "directory": str(partials_dir),
+                }
+                manifest = partials_dir / "manifest.json"
+                pending = manifest.with_suffix(".tmp")
+                pending.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+                pending.replace(manifest)
+        except BaseException:
+            if kept_dir is not None:
+                kept_dir.cleanup()
+            elif save_entropy:
+                shutil.rmtree(partials_dir, ignore_errors=True)
+            raise
 
-    if save_entropy:
-        self._entropy_tempdir = kept_dir
-        self._entropy_partials = {
-            "paths": partials,
-            "chunks": chunks,
-            "parallel_chunks": parallel_chunks,
-            "circuit_id": _circuit_identifier(circuit_json),
-            "directory": str(partials_dir),
-        }
+    clear_saved_entropy(self)
+    self._entropy_tempdir = kept_dir
+    self._entropy_partials = metadata
+    self.entropy = float(merged["total_entropy"])
     return self.entropy
 
 
 def _simulate_per_gate(overview: dict[str, Any], gpu: bool | None) -> dict[str, Any]:
     """Server response for ``overview`` with the entropies of every gate."""
+    if os.environ.get("CIRCUITROPY_NO_SERVER"):
+        with IronSimServer() as server:
+            return server.simulate(overview, mode=_server_mode(gpu), per_gate=True)
     return shared_server().simulate(overview, mode=_server_mode(gpu), per_gate=True)
 
 
@@ -370,12 +386,12 @@ def energy_in(self, gate_id: int, detailed: bool = False):
             "energy_in() does not run a new simulation or generate partials automatically."
         )
 
-    try:
-        gate_id_int = int(gate_id)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("gate_id must be an integer") from exc
-    if gate_id_int < 0:
-        raise ValueError("gate_id must be a non-negative integer")
+    if metadata["circuit_id"] != _circuit_identifier(_state_overview(self)):
+        raise RuntimeError(
+            "The circuit changed since entropy was saved. Re-run update_entropy(save_entropy=True)."
+        )
+
+    gate_id_int = _u32(gate_id, "gate_id")
 
     _check_binary()
 
@@ -390,7 +406,7 @@ def energy_in(self, gate_id: int, detailed: bool = False):
 
     try:
         result = subprocess.run(
-            [str(_BINARY), "energy", str(gate_id_int), *partials, "--json"],
+            [str(_BINARY), "energy", str(gate_id_int), *partials, "--require-complete", "--json"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -408,6 +424,12 @@ def energy_in(self, gate_id: int, detailed: bool = False):
         payload = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Unexpected output from circuit_sim energy:\n{result.stdout}") from exc
+
+    if (
+        payload["circuit_hash"] != metadata["circuit_hash"]
+        or payload["coverage"] != metadata["coverage"]
+    ):
+        raise RuntimeError("Saved entropy partials do not match the original simulation.")
 
     if not detailed:
         return float(payload["energy"])

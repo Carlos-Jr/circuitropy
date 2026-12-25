@@ -128,3 +128,8 @@ optimized.write_json("half_adder_eo.json")
 optimized.write_verilog("half_adder_eo.v", module_name="half_adder_eo")
 optimized.visualize_dag("half_adder_eo.png", orientation="horizontal")
 ```
+
+Use JSON when you want to reimport an EO or DO circuit and reproduce its
+reported entropy. Verilog uses a separate assignment for every output. When
+reimported, each assignment becomes a separate node and changes how entropy
+is counted. The exporter warns when the circuit has multi-output nodes.

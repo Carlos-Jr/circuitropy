@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from copy import deepcopy
 from typing import Any
 
 from . import schema
@@ -29,7 +30,7 @@ def to_json(
     if output_path is not None:
         with open(output_path, "w", encoding="utf-8") as handle:
             json.dump(document, handle, ensure_ascii=False, indent=2)
-    return document
+    return deepcopy(document)
 
 
 def write_json(self, output_path: str | os.PathLike[str]) -> None:
@@ -56,7 +57,7 @@ def from_json(cls, source: str | os.PathLike[str] | dict[str, Any]):
     instance.file_name = str(document["file_name"])
     instance.pi = list(document["pis"])
     instance.po = list(document["pos"])
-    instance.node = list(document["nodes"])
+    instance.node = deepcopy(document["nodes"])
     instance.entropy = None
     clear_saved_entropy(instance)
     return instance

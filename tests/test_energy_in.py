@@ -1,4 +1,6 @@
 import math
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -70,3 +72,52 @@ def test_energy_in_rejects_unknown_gate_after_saved_entropy(tmp_path: Path) -> N
 
     with pytest.raises(ValueError, match="999"):
         tb.energy_in(999)
+
+
+def test_parallel_runs_keep_isolated_partials_and_validate_identity(tmp_path: Path) -> None:
+    and_gate = _build_and_tb()
+    xor_gate = and_gate.copy()
+    xor_gate.node[0]["fanout"][0]["op"] = "^"
+
+    def save(circuit: Circuitropy) -> float:
+        return circuit.update_entropy(chunks=3, save_entropy=True, entropy_dir=tmp_path, gpu=False)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        and_total, xor_total = executor.map(save, (and_gate, xor_gate))
+    original = and_gate.energy_in(2, detailed=True)
+    other = xor_gate.energy_in(2, detailed=True)
+    assert original["energy"] == and_total
+    assert other["energy"] == xor_total == 1.0
+    assert original["directory"] != other["directory"]
+    assert Path(original["directory"], "manifest.json").is_file()
+    for src, dst in zip(other["partials"], original["partials"], strict=True):
+        shutil.copyfile(src, dst)
+    with pytest.raises(RuntimeError, match="original simulation"):
+        and_gate.energy_in(2)
+
+
+def test_mutation_invalidates_saved_energy_and_json_isolates_state() -> None:
+    circuit = _build_and_tb()
+    original = circuit.update_entropy(chunks=3, save_entropy=True, gpu=False)
+    document = circuit.to_json()
+    clone = Circuitropy.from_json(document)
+    clone.node[0]["fanout"][0]["op"] = "^"
+    assert document["nodes"][0]["fanout"][0]["op"] == "&"
+    document["nodes"][0]["fanout"][0]["op"] = "|"
+    assert circuit.node[0]["fanout"][0]["op"] == "&"
+    assert circuit.energy_in(2) == original
+    circuit.node[0]["fanout"][0]["op"] = "^"
+    assert circuit.gate_energies(gpu=False)[2] == 1.0
+    with pytest.raises(RuntimeError, match="circuit changed"):
+        circuit.energy_in(2)
+
+
+def test_gate_ids_cannot_be_truncated() -> None:
+    circuit = _build_and_tb()
+    circuit.update_entropy(chunks=2, save_entropy=True, gpu=False)
+    with pytest.raises(ValueError, match="gate_id must be an integer"):
+        circuit.energy_in(2.9)
+    with circuit.incremental() as session:
+        with pytest.raises(ValueError, match="gate_id must be an integer"):
+            session.remove_gate(2.9)
+        assert session.energy(2) == circuit.energy_in(2)

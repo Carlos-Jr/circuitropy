@@ -42,9 +42,11 @@ reloaded into Circuitropy for measurement.
 circuitropy optimize circuit.aig --backend abc --script "balance; rewrite" --entropy
 ```
 
-With ABC installed, every CLI command accepts `.aig` files as input. ABC does not
-read the ASCII variant (`.aag`); convert it first with `aigtoaig`, or hand it
-directly to `circuit_sim`, which reads both.
+The CLI uses the native simulator parser to analyze both `.aig` and `.aag`.
+When optimizing a binary `.aig` with the ABC backend, the CLI passes the file
+directly to ABC. When optimizing a `.aag` through the CLI, ABC receives the
+Verilog export of the imported circuit. The ABC trajectory's `import_s`
+column measures the reimport of each intermediate netlist.
 
 ## Combining ABC with EO/DO
 

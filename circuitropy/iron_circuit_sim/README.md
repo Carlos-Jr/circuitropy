@@ -614,8 +614,8 @@ unaligned ranges, partial last words, multi-tile sweeps and PI indices past the
 circuit_sim <input.json|.aig|.aag> [-o states.txt] [--no-report] [--json] \
   [--mode auto|cpu|full|chunk|gpu] [--start <u64>] [--count <u64>] \
   [--block-size <u64>] [--binary <partial.bin>]
-circuit_sim merge <p1.bin> [p2.bin ...] [-o merged.txt] [--json]
-circuit_sim energy <gate_id> <p1.bin> [p2.bin ...] [--json]
+circuit_sim merge <p1.bin> [p2.bin ...] [-o merged.txt] [--require-complete] [--json]
+circuit_sim energy <gate_id> <p1.bin> [p2.bin ...] [--require-complete] [--json]
 circuit_sim devices
 circuit_sim serve
 ```
@@ -630,6 +630,11 @@ precision; `backend` is the mode that really ran, which is how to see what
 `auto` chose. `energy` reads binary partials, merges only
 the requested gate and returns its `H(input_joint) - H(output_joint)` without
 simulating.
+
+`merge` and `energy` include a JSON `coverage` object with the sorted
+`[start, count]` ranges, total vectors, number of primary inputs, and
+`complete`. Use `--require-complete` to reject a missing slice or a gap
+when collecting a full-table run.
 
 ## 7. Server mode (repeated evaluations)
 
@@ -784,11 +789,12 @@ pattern `1` three times, …):
 
 ### Binary partial file
 
-Binary format version 5 (older partials are not read). Header, little-endian:
+The simulator writes version 6. It also reads version 5, which uses the same
+header and records without the checksum. Header, little-endian:
 
 ```text
   magic[4]       = "CSIM"
-  version u8     = 5
+  version u8     = 6
   flags   u8     = 0
   n_pis   u32
   start   u64
@@ -812,8 +818,11 @@ Each record:
 The raw payload stores `input_joint` followed by `output_joint`. Counts are
 LEB128 varints and histogram runs use tags for zero runs, repeated values, and
 literal runs. Each record is LZ4-compressed and the compressed form is stored
-only when smaller than raw. `merge` validates `circuit_hash`, `n_pis`, the
-record schema and overlap between `[start, start + count)` ranges.
+only when smaller than raw. Version 6 ends with a little-endian 64-bit FNV-1a
+checksum of the header and records to detect accidental corruption.
+`merge` validates the circuit identity, ranges, record shapes and histogram
+totals before adding counts. `energy` requires the requested gate in every
+partial and checks its shape and histogram totals.
 
 ## 10. Code organization
 

@@ -183,8 +183,10 @@ def test_batch_reports_every_netlist_despite_a_broken_one(
     assert [(row["file"], row["method"]) for row in rows] == [
         (name, method) for name in ("a.v", nested) for method in ("original", "eo", "do")
     ]
-    assert (rows[0]["size"], rows[0]["depth"], rows[0]["energy"]) == ("1", "1", "1.188722")
-    assert (rows[3]["size"], rows[3]["depth"], rows[3]["energy"]) == ("2", "2", "1.877444")
+    assert (rows[0]["size"], rows[0]["depth"]) == ("1", "1")
+    assert (rows[3]["size"], rows[3]["depth"]) == ("2", "2")
+    assert float(rows[0]["energy"]) == pytest.approx(1.188721875540867, abs=1e-12, rel=0)
+    assert float(rows[3]["energy"]) == pytest.approx(1.8774437510817341, abs=1e-12, rel=0)
     assert all(row["image_path"] == "" for row in rows)
 
 

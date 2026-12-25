@@ -1,6 +1,7 @@
 """Export of circuit overviews as structural Verilog."""
 
 import re
+import warnings
 from itertools import combinations
 from typing import Any
 
@@ -218,6 +219,7 @@ def write_verilog(
 
     Every node output becomes a wire with one ``assign``, and a majority is
     expanded into a sum of products, which limits it to 19 inputs.
+    Use JSON to preserve multi-output nodes and their joint entropy.
     ``module_name`` defaults to the circuit's file name without its extension.
     """
     overview = _state_overview(self)
@@ -321,5 +323,12 @@ def write_verilog(
 
     lines.append("endmodule")
 
+    if any(len(node["fanout"]) > 1 for node in node_by_id.values()):
+        warnings.warn(
+            "Verilog exports each output as a separate assignment. Use JSON to preserve "
+            "multi-output nodes and reproduce their entropy after reimport.",
+            UserWarning,
+            stacklevel=2,
+        )
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
